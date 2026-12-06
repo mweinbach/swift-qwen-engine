@@ -11,8 +11,9 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
     // The best case verifies one sequence, shares eight experts in each
     // layer, and performs both the cutoff and refinement dot products.
     for indexed in [false, true] {
-        let work = DecodeWork.idealDFlash2(layers: 40, expertsPerToken: 8, indexed: indexed)
+        let work = DecodeWork.idealDFlash2(layers: 40, expertsPerToken: 8, indexed: indexed, packedLayers: 35)
         guard work.speculative, work.modelDrafts == 1, work.steps == 1, work.sequences == 1, work.expertReads == 320,
+              work.packedExpertReads == 280,
               work.verifiedPositions == 8, work.acceptedProposals == 7, work.outputTokens == 8,
               work.indexedTargetSteps == (indexed ? 1 : 0), work.targetRows == (indexed ? 16 : 0),
               work.indexedDraftSteps == (indexed ? 1 : 0), work.draftRows == (indexed ? 224 : 0) else {
@@ -55,14 +56,15 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
 
     // Both packed and raw tiles, including zeros, sign bits, full mantissas,
     // exponent boundaries, partial batches, and both result types.
-    do {
-        let m = 256, k = 2048
+    for k in [2048, 4096] {
+        let m = 256
         var w = [UInt16](repeating: 0, count: m * k)
         var x = [UInt16](repeating: 0, count: 8 * k)
         for i in w.indices {
-            let exponent = 105 + ((i / 256) % 6) + ((i * 17 + i / 11) % 16)
+            let base = (i / 256) % 16 == 1 ? 128 : 105 + ((i / 256) % 6)
+            let exponent = base + ((i * 17 + i / 11) % 16)
             w[i] = UInt16((i % 3 == 0 ? 0x8000 : 0) | (exponent << 7) | ((i * 23) & 127))
-            if i % 1024 == 0 { w[i] = 0 }
+            if i % 2048 == 0 { w[i] = 0 }
         }
         for i in x.indices { x[i] = f32ToBf16(sinf(Float(i) * 0.013)) }
         let dw = try CudaBuffer(bytes: w.count * 2), dx = try CudaBuffer(bytes: x.count * 2)
@@ -71,7 +73,7 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
         try x.withUnsafeBytes { try dx.copyFromHost($0.baseAddress!, bytes: $0.count) }
         try kernels.prepareDecodeWeights([dw], stream: stream)
         let tiles = w.count / 256
-        guard kernels.decodeBytesRead(dw) == tiles * 385 + tiles / 4 * 128 else {
+        guard kernels.decodeBytesRead(dw) == tiles * 385 + tiles / 8 * 128 else {
             throw CheckFailure("Unexpected BF16 fallback tile count")
         }
         for t in 1...8 {
@@ -87,7 +89,42 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
                 }
             }
         }
-        print("[TEST] Lossless BF16 vs original, T=1...8, BF16 and F32: bit-exact PASS")
+        print("[TEST] Lossless BF16 vs original, K=\(k), T=1...8, BF16 and F32: bit-exact PASS")
+    }
+
+    // Use the production sizes so both the A/B prefix and the final QKVZ
+    // rows of the fused grid run. Include raw fallback tiles in the cache.
+    do {
+        let m = 12_288, k = 2048
+        func matrix(_ rows: Int, _ seed: Int) throws -> CudaBuffer {
+            var w = [UInt16](repeating: 0, count: rows * k)
+            for i in w.indices {
+                let bits = (i &* 1_664_525 &+ seed) & 0xffff
+                w[i] = UInt16(0x3900 + (bits & 0x03ff) + (bits & 0x8000))
+                if i % 7936 == 0 { w[i] = 0 }
+            }
+            let d = try CudaBuffer(bytes: w.count * 2)
+            try w.withUnsafeBytes { try d.copyFromHost($0.baseAddress!, bytes: $0.count) }
+            return d
+        }
+        let qkvZ = try matrix(m, 7), ab = try matrix(64, 41), x = try matrix(8, 137)
+        let ref = try CudaBuffer(bytes: 8 * m * 2), got = try CudaBuffer(bytes: ref.byteCount)
+        let refAB = try CudaBuffer(bytes: 8 * 64 * 4), gotAB = try CudaBuffer(bytes: refAB.byteCount)
+        try kernels.prepareDecodeWeights([qkvZ], stream: stream)
+        for t in 1...8 {
+            try kernels.bf16GemmSkinny(w: qkvZ.ptr, x: x.ptr, y: ref.ptr, m: m, k: k, t: t, stream: stream)
+            try kernels.bf16GemvF32(w: ab.ptr, x: x.ptr, y: refAB.ptr, m: 64, k: k, t: t, stream: stream)
+            try kernels.deltaNetInputs(cublas: cublas, wQkvZ: qkvZ.ptr, wAB: ab.ptr,
+                                       x: x.ptr, qkvZ: got.ptr, ab: gotAB.ptr, hiddenDim: k, t: t, stream: stream)
+            try stream.synchronize()
+            for (lhs, rhs, bytes) in [(ref, got, t * m * 2), (refAB, gotAB, t * 64 * 4)] {
+                var a = [UInt8](repeating: 0, count: bytes), b = a
+                try a.withUnsafeMutableBytes { try lhs.copyToHost($0.baseAddress!, bytes: $0.count) }
+                try b.withUnsafeMutableBytes { try rhs.copyToHost($0.baseAddress!, bytes: $0.count) }
+                guard a == b else { throw CheckFailure("DeltaNet input projection mismatch at T=\(t)") }
+            }
+        }
+        print("[TEST] Fused DeltaNet inputs vs separate BF16 and FP32 projections, T=1...8: bit-exact PASS")
     }
 
     // Exercise the different fused matrix layouts, including the final
@@ -259,20 +296,27 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
 
     // Compare both decode buckets and multi-tile prefill against independent
     // per-token experts, including pairs beyond the old eight-bit index range.
-    for T in [8, 37, 256] {
-        let H = 2048, I = 512, topK = 8, numE = 32
+    for (T, numE) in [(1, 8), (2, 16), (3, 8), (5, 8), (7, 8), (8, 8), (8, 32), (8, 64), (37, 32), (256, 32)] {
+        let H = 2048, I = 512, topK = 8
         var wGu = [UInt8](repeating: 0, count: numE * 2 * I * (H / 2))
-        var sGu = [UInt8](repeating: 0x38, count: numE * 2 * I * (H / 16))
+        var sGu = [UInt8](repeating: 0x40, count: numE * 2 * I * (H / 16))
         var s2Gu = [Float](repeating: 0.25, count: numE * 2)
         var wDn = [UInt8](repeating: 0, count: numE * H * (I / 2))
-        var sDn = [UInt8](repeating: 0x38, count: numE * H * (I / 16))
+        var sDn = [UInt8](repeating: 0x40, count: numE * H * (I / 16))
         var s2Dn = [Float](repeating: 0.125, count: numE)
         for i in stride(from: 0, to: wGu.count, by: 17) { wGu[i] = UInt8(((i * 7 + 3) & 0x0F) | (((i * 11 + 5) & 0x0F) << 4)) }
-        for i in stride(from: 0, to: sGu.count, by: 7) { sGu[i] = UInt8(0x32 + (i % 10)) }
+        for i in stride(from: 0, to: sGu.count, by: 7) { sGu[i] = UInt8(0x40 + (i % 63)) }
         for i in stride(from: 0, to: wDn.count, by: 13) { wDn[i] = UInt8(((i * 5 + 1) & 0x0F) | (((i * 9 + 2) & 0x0F) << 4)) }
-        for i in stride(from: 0, to: sDn.count, by: 5) { sDn[i] = UInt8(0x32 + (i % 10)) }
-        for i in 0..<s2Gu.count { s2Gu[i] = 0.2 + 0.01 * Float(i % 7) }
-        for i in 0..<s2Dn.count { s2Dn[i] = 0.1 + 0.01 * Float(i % 5) }
+        for i in stride(from: 0, to: sDn.count, by: 5) { sDn[i] = UInt8(0x40 + (i % 63)) }
+        // The only invalid byte, if present, is in the final 128-scale group.
+        // Exercise both validation tables and both out-of-range directions.
+        let shouldPack = T != 37 && T != 2
+        if !shouldPack {
+            if T == 2 { sGu[sGu.count - 1] = 0x3f }
+            else { sDn[sDn.count - 1] = 0x80 }
+        }
+        for i in 0..<s2Gu.count { s2Gu[i] = 0.002 + 0.0001 * Float(i % 7) }
+        for i in 0..<s2Dn.count { s2Dn[i] = 0.001 + 0.0001 * Float(i % 5) }
 
         var hx = [UInt16](repeating: 0, count: T * H)
         for i in 0..<hx.count { hx[i] = f32ToBf16(sinf(Float(i) * 0.013) * 0.4) }
@@ -280,12 +324,13 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
         for i in 0..<hShOut.count { hShOut[i] = f32ToBf16(cosf(Float(i) * 0.019) * 0.1) }
         let hShGate = (0..<T).map { Float($0 % 11 - 5) * 0.1 }
 
-        // Overlapping expert sets, with distinct experts within each token.
+        // Exercise empty tails, a completely full grid, and partially filled tiles.
         var hIds = [Int32](repeating: 0, count: T * topK)
         var hWts = [Float](repeating: 0, count: T * topK)
         for t in 0..<T {
             for k in 0..<topK {
-                hIds[t * topK + k] = Int32((t * 3 + k * 2) % numE)
+                let expert = numE == 32 ? (t * 3 + k * 2) % numE : (t * topK + k) % numE
+                hIds[t * topK + k] = Int32(expert)
                 hWts[t * topK + k] = 0.05 + 0.02 * Float(k)
             }
         }
@@ -306,12 +351,31 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
         try kernels.nvfp4MoeGateUpSilu(x: dX.ptr, expertIds: dIds.ptr, gateUpFp4: dWGu.ptr, gateUpScales: dSGu.ptr, gateUpGscale: dS2Gu.ptr, outInter: dInterRef.ptr, hiddenDim: H, interDim: I, topK: topK, t: T, stream: stream)
         try kernels.nvfp4MoeDownReduce(inter: dInterRef.ptr, expertIds: dIds.ptr, expertWeights: dWts.ptr, downFp4: dWDn.ptr, downScales: dSDn.ptr, downGscale: dS2Dn.ptr, sharedOut: dShOut.ptr, sharedGate: dShGate.ptr, out: dOutRef.ptr, hiddenDim: H, interDim: I, topK: topK, t: T, stream: stream)
 
+        let packed = try kernels.packExpertScales(gateUp: dSGu, down: dSDn, stream: stream)
+        guard (packed != nil) == shouldPack else { throw CheckFailure("Incorrect scale fallback at T=\(T)") }
+        let layout: ExpertScaleLayout = shouldPack ? .packed6 : .fp8
+        let gate = packed?.gateUp ?? dSGu, down = packed?.down ?? dSDn
         let counter = try CudaBuffer(bytes: 4)
         try counter.zero(on: stream)
         try kernels.moeBuildExpertGroups(expertIds: dIds.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr,
                                          groupPairs: dGP.ptr, totalPairs: T * topK, routedExperts: counter.ptr, stream: stream)
-        try kernels.nvfp4MoeGateUpSiluGrouped(x: dX.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, gateUpFp4: dWGu.ptr, gateUpScales: dSGu.ptr, gateUpGscale: dS2Gu.ptr, outInter: dInterGrp.ptr, t: T, stream: stream)
-        try kernels.nvfp4MoeDownGrouped(inter: dInterGrp.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, expertWeights: dWts.ptr, downFp4: dWDn.ptr, downScales: dSDn.ptr, downGscale: dS2Dn.ptr, partialOut: dPartial.ptr, sharedOut: dShOut.ptr, sharedGate: dShGate.ptr, out: dOutGrp.ptr, hiddenDim: H, t: T, stream: stream)
+        if T == 1 {
+            try kernels.nvfp4MoeGateUpSilu(x: dX.ptr, expertIds: dIds.ptr, gateUpFp4: dWGu.ptr,
+                gateUpScales: gate.ptr, gateUpGscale: dS2Gu.ptr, outInter: dInterGrp.ptr,
+                hiddenDim: H, interDim: I, topK: topK, t: T, scaleLayout: layout, stream: stream)
+            try kernels.nvfp4MoeDownReduce(inter: dInterGrp.ptr, expertIds: dIds.ptr, expertWeights: dWts.ptr,
+                downFp4: dWDn.ptr, downScales: down.ptr, downGscale: dS2Dn.ptr,
+                sharedOut: dShOut.ptr, sharedGate: dShGate.ptr, out: dOutGrp.ptr,
+                hiddenDim: H, interDim: I, topK: topK, t: T, scaleLayout: layout, stream: stream)
+        } else {
+            try kernels.nvfp4MoeGateUpSiluGrouped(x: dX.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr,
+                groupPairs: dGP.ptr, gateUpFp4: dWGu.ptr, gateUpScales: gate.ptr, gateUpGscale: dS2Gu.ptr,
+                outInter: dInterGrp.ptr, t: T, scaleLayout: layout, stream: stream)
+            try kernels.nvfp4MoeDownGrouped(inter: dInterGrp.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr,
+                groupPairs: dGP.ptr, expertWeights: dWts.ptr, downFp4: dWDn.ptr, downScales: down.ptr,
+                downGscale: dS2Dn.ptr, partialOut: dPartial.ptr, sharedOut: dShOut.ptr, sharedGate: dShGate.ptr,
+                out: dOutGrp.ptr, hiddenDim: H, t: T, scaleLayout: layout, stream: stream)
+        }
         try stream.synchronize()
 
         var unique: UInt32 = 0
@@ -322,7 +386,7 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
         try outGrp.withUnsafeMutableBytes { try dOutGrp.copyToHost($0.baseAddress!, bytes: $0.count) }
         var maxErr: Float = 0
         for i in 0..<(T * H) { maxErr = max(maxErr, abs(bf16ToF32(outRef[i]) - bf16ToF32(outGrp[i]))) }
-        print(String(format: "[TEST] nvfp4_moe_grouped vs ungrouped (T=%d): max_err = %.6f %@", T, maxErr, outRef == outGrp ? "PASS" : "FAIL"))
+        print(String(format: "[TEST] NVFP4 vs original (T=%d, experts=%d, %@): max_err = %.6f %@", T, numE, shouldPack ? "packed" : "raw", maxErr, outRef == outGrp ? "PASS" : "FAIL"))
         if outRef != outGrp {
             throw NSError(domain: "SelfTest", code: 5, userInfo: [NSLocalizedDescriptionKey: "Grouped NVFP4 MoE mismatch: \(maxErr)"])
         }

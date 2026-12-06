@@ -76,10 +76,12 @@ try {
         $result = Invoke-Measurement $case $Repeat
         if ($CheckReference) {
             $previousPack = $env:QWEN_PACK_BF16
+            $previousScales = $env:QWEN_PACK_EXPERT_SCALES
             $previousGain = $env:QWEN_DRAFT_GAIN
             $runLookup = $env:QWEN_PROMPT_LOOKUP
             try {
                 $env:QWEN_PACK_BF16 = '0'
+                $env:QWEN_PACK_EXPERT_SCALES = '0'
                 $env:QWEN_DRAFT_GAIN = '0'
                 $env:QWEN_PROMPT_LOOKUP = '0'
                 $reference = Invoke-Measurement $case 1
@@ -87,6 +89,7 @@ try {
                 Write-Host "Full-weight token digests match for $case."
             } finally {
                 $env:QWEN_PACK_BF16 = $previousPack
+                $env:QWEN_PACK_EXPERT_SCALES = $previousScales
                 $env:QWEN_DRAFT_GAIN = $previousGain
                 $env:QWEN_PROMPT_LOOKUP = $runLookup
             }

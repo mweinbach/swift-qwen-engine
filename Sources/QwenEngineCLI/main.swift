@@ -648,6 +648,7 @@ private func runBench(_ cfg: CLIArgs) throws {
     print(String(format: "Model Load: %.2f s | MoE: %d/40 VRAM, %d/40 Pinned DDR5 | VRAM Allocated: %.2f GiB (NVFP4 %.2f + Dense %.2f + lm_head %.2f + DFlash2 %.2f + KV/Snaps %.2f + Scratch %.2f + Packed %.2f)",
                  loadSec, vb.residentExpertLayers, vb.pinnedExpertLayers, vb.totalEngineGiB, vb.nvfp4ExpertsGiB, vb.bf16DenseGiB, vb.lmHeadGiB, vb.dflash2GiB, vb.kvAndStatesGiB, vb.scratchGiB, vb.decodeCacheGiB))
 
+    print("[Expert scales] \(engine.weights.packedExpertLayers)/\(engine.weights.config.numLayers) layers packed losslessly")
     print(String(format: "[Decode Cache] %.2f GiB extra | Dense + full head %.3f GB -> %.3f GB before screening",
                  vb.decodeCacheGiB, Double(engine.weights.vramBytesDense + engine.weights.vramBytesLmHead) / 1e9,
                  Double(engine.decodeWeightBytes) / 1e9))
@@ -1052,7 +1053,7 @@ private func printHelp() {
       --system <text>         Optional system prompt
       --effort off|low|high|xhigh
       --max-tokens <N>        Maximum generated tokens (default 256)
-      --repeat <N>            Repeat bench or bench-batch on one load and check token IDs
+      --repeat <N>            Repeat bench, bench-batch or profile on one load. Benchmarks check token IDs.
       --temp <F>              Temperature (0.0 = greedy)
       --tap next_attn_mixed|final_hc_mixed|stream_mean|mlp_mixed|curr_attn_mixed (default: next_attn_mixed)
       --compare-taps          In bench mode, benchmark all DFlash2 tap modes against AR baseline
@@ -1103,8 +1104,11 @@ do {
             directSSD: cfg.directSSD,
             maxResidentExpertLayers: cfg.vramLayers
         )
-        print(try engine.profileBreakdown(t: 1, verifyMode: false))
-        print(try engine.profileBreakdown(t: 8, verifyMode: true))
+        for round in 1...cfg.repeatCount {
+            if cfg.repeatCount > 1 { print("\n[Run \(round) of \(cfg.repeatCount)]") }
+            print(try engine.profileBreakdown(t: 1, verifyMode: false))
+            print(try engine.profileBreakdown(t: 8, verifyMode: true))
+        }
     case "microbench":
         try runMicrobench()
     case "serve":

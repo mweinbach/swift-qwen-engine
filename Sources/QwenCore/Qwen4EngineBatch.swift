@@ -129,8 +129,11 @@ extension Qwen4Engine {
                 switch lw.mixer {
                 case let .linear(gdn):
                     let li = state.linearIndexForLayer[l]
-                    try kernels.linearBF16(cublas: cublas, w: gdn.inProjQkvZ.ptr, x: state.mixedIn.ptr, y: state.gdnQkvZ.ptr, m: 12_288, k: cfg.hiddenSize, t: t, stream: stream)
-                    try kernels.linearBF16(cublas: cublas, w: gdn.inProjAB.ptr, x: state.mixedIn.ptr, y: state.gdnAB.ptr, m: 64, k: cfg.hiddenSize, t: t, yIsF32: true, stream: stream)
+                    try kernels.deltaNetInputs(
+                        cublas: cublas, wQkvZ: gdn.inProjQkvZ.ptr, wAB: gdn.inProjAB.ptr,
+                        x: state.mixedIn.ptr, qkvZ: state.gdnQkvZ.ptr, ab: state.gdnAB.ptr,
+                        hiddenDim: cfg.hiddenSize, t: t, stream: stream
+                    )
                     try kernels.causalConv1dSiluStrided(
                         x: state.gdnQkvZ.ptr, convState: slot.gdnConvStates[li].ptr, convSnaps: 0,
                         weight: gdn.conv1d.ptr, out: state.gdnQkvConv.ptr,
@@ -192,11 +195,11 @@ extension Qwen4Engine {
                 let ep = try resolveExpertPointers(moe: moe, t: t)
                 if t >= 2 && t <= 256 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
                     try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: t * 8, stream: stream)
-                    try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, t: t, stream: stream)
-                    try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: t, stream: stream)
+                    try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, t: t, scaleLayout: moe.scaleLayout, stream: stream)
+                    try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: t, scaleLayout: moe.scaleLayout, stream: stream)
                 } else {
-                    try kernels.nvfp4MoeGateUpSilu(x: state.mixedIn.ptr, expertIds: state.expertIds.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, stream: stream)
-                    try kernels.nvfp4MoeDownReduce(inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, stream: stream)
+                    try kernels.nvfp4MoeGateUpSilu(x: state.mixedIn.ptr, expertIds: state.expertIds.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, scaleLayout: moe.scaleLayout, stream: stream)
+                    try kernels.nvfp4MoeDownReduce(inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, scaleLayout: moe.scaleLayout, stream: stream)
                 }
                 try kernels.hcInjectAdd(hyperStates: state.hyperStates.ptr, blockOut: state.moeOut.ptr, injectLogits: state.injectLogits.ptr, hiddenDim: cfg.hiddenSize, hcCount: cfg.hcCount, t: t, stream: stream)
             }
@@ -322,8 +325,11 @@ extension Qwen4Engine {
             switch lw.mixer {
             case let .linear(gdn):
                 let li = state.linearIndexForLayer[l]
-                try kernels.linearBF16(cublas: cublas, w: gdn.inProjQkvZ.ptr, x: state.mixedIn.ptr, y: state.gdnQkvZ.ptr, m: 12_288, k: cfg.hiddenSize, t: b, stream: stream)
-                try kernels.linearBF16(cublas: cublas, w: gdn.inProjAB.ptr, x: state.mixedIn.ptr, y: state.gdnAB.ptr, m: 64, k: cfg.hiddenSize, t: b, yIsF32: true, stream: stream)
+                try kernels.deltaNetInputs(
+                    cublas: cublas, wQkvZ: gdn.inProjQkvZ.ptr, wAB: gdn.inProjAB.ptr,
+                    x: state.mixedIn.ptr, qkvZ: state.gdnQkvZ.ptr, ab: state.gdnAB.ptr,
+                    hiddenDim: cfg.hiddenSize, t: b, stream: stream
+                )
                 try kernels.causalConv1dSiluBatched(
                     x: state.gdnQkvZ.ptr,
                     convStatePtrs: state.batchGdnConvPtrsDev.offset(li * cap * 8),
@@ -382,12 +388,12 @@ extension Qwen4Engine {
 
             let ep = try resolveExpertPointers(moe: moe, t: b)
             if b >= 2 && b <= 8 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
-                try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: b * 8, routedExperts: state.routedExperts.ptr, stream: stream)
-                try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, t: b, stream: stream)
-                try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: b, stream: stream)
+                try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: b * 8, routedExperts: state.expertCounter(for: moe.scaleLayout), stream: stream)
+                try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, t: b, scaleLayout: moe.scaleLayout, stream: stream)
+                try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: b, scaleLayout: moe.scaleLayout, stream: stream)
             } else {
-                try kernels.nvfp4MoeGateUpSilu(x: state.mixedIn.ptr, expertIds: state.expertIds.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: b, stream: stream)
-                try kernels.nvfp4MoeDownReduce(inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: b, stream: stream)
+                try kernels.nvfp4MoeGateUpSilu(x: state.mixedIn.ptr, expertIds: state.expertIds.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: b, scaleLayout: moe.scaleLayout, stream: stream)
+                try kernels.nvfp4MoeDownReduce(inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: b, scaleLayout: moe.scaleLayout, stream: stream)
             }
             if l >= 1 {
                 let nextNormW = (l + 1 < cfg.numLayers) ? weights.layers[l + 1].attnHC.hcNorm.ptr : weights.finalHCMixer.hcNorm.ptr
@@ -610,7 +616,7 @@ extension Qwen4Engine {
                 let b = activeIndices.count
                 work.steps += 1
                 work.sequences += b
-                if b == 1 { work.expertReads += weights.config.numLayers * weights.config.numExpertsPerTok }
+                if b == 1 { recordSingleTokenExperts(steps: 1, into: &work) }
                 var sampledTokens = [Int32](repeating: tokenizer.eosTokenId, count: b)
                 if allGreedy {
                     try state.argmaxOut.copyToHostAsync(state.hostArgmax.rawPtr, bytes: b * 4, on: stream)
@@ -732,7 +738,7 @@ extension Qwen4Engine {
         }
 
         let totalWallMs = Double(DispatchTime.now().uptimeNanoseconds &- tBatchStart) / 1e6
-        work.expertReads += try readRoutedExperts()
+        try recordRoutedExperts(into: &work)
         try recordHeadCounts(into: &work)
         let finalResults = allResults.compactMap { $0 }
         let bm = BatchGenerationMetrics(

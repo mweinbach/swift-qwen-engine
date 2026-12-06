@@ -79,10 +79,10 @@ public struct PLEWeights {
 public enum ExpertBacking {
     case vram(
         gateUpFp4: CudaBuffer,     // [256, 1024, 1024] U8 (256 MiB)
-        gateUpScales: CudaBuffer,  // [256, 1024, 128] F8_E4M3 (32 MiB)
+        gateUpScales: CudaBuffer,  // 32 MiB FP8 or 24 MiB packed
         gateUpGscale: CudaBuffer,  // [256, 2] F32
         downFp4: CudaBuffer,       // [256, 2048, 256] U8 (128 MiB)
-        downScales: CudaBuffer,    // [256, 2048, 32] F8_E4M3 (16 MiB)
+        downScales: CudaBuffer,    // 16 MiB FP8 or 12 MiB packed
         downGscale: CudaBuffer     // [256] F32
     )
     case pinnedHost(
@@ -118,6 +118,7 @@ public final class ExpertStagingBuffer: @unchecked Sendable {
 
 public struct MoENVFP4Weights {
     public let experts: ExpertBacking
+    public let scaleLayout: ExpertScaleLayout
 
     // Router & Shared Expert in exact BF16 (always VRAM resident):
     // Stacked [1281, 2048] = [0..255 routerGate, 256..767 sharedGateProj, 768..1279 sharedUpProj, 1280 sharedExpertGate]
@@ -174,6 +175,8 @@ public final class Qwen4Weights: @unchecked Sendable {
     public let vramBytesDense: UInt64
     public let vramBytesLmHead: UInt64
 
+    public let packedExpertLayers: Int
+
     /// Immutable BF16 matrices read by the decode and verification kernels.
     internal var decodeMatrices: [CudaBuffer] {
         var result = [lmHead, finalHCMixer.mixDownAndInject, finalHCMixer.mixUp]
@@ -196,6 +199,7 @@ public final class Qwen4Weights: @unchecked Sendable {
         maxResidentExpertLayers: Int? = nil,
         reserveVramGiB: Double = 2.0,
         plannedExtraVramGiB: Double = 2.0,
+        expertScalePacker: BlackwellKernels? = nil,
         onProgress: ((Double, String) -> Void)? = nil
     ) throws {
         let loader = try ShardedSafetensors(dir: modelDir)
@@ -390,12 +394,13 @@ public final class Qwen4Weights: @unchecked Sendable {
             let guGsDev = try CudaBuffer(bytes: 256 * 2 * 4)
             let dnGsDev = try CudaBuffer(bytes: 256 * 4)
             let backing: ExpertBacking
+            var scaleLayout = ExpertScaleLayout.fp8
 
             if keepInVram {
                 let guFp4Dev = try CudaBuffer(bytes: gateUpFp4LayerBytes)
-                let guScDev = try CudaBuffer(bytes: gateUpScLayerBytes)
+                var guScDev = try CudaBuffer(bytes: gateUpScLayerBytes)
                 let dnFp4Dev = try CudaBuffer(bytes: downFp4LayerBytes)
-                let dnScDev = try CudaBuffer(bytes: downScLayerBytes)
+                var dnScDev = try CudaBuffer(bytes: downScLayerBytes)
 
                 for baseE in stride(from: 0, to: 256, by: chunkExperts) {
                     let endE = min(256, baseE + chunkExperts)
@@ -448,7 +453,20 @@ public final class Qwen4Weights: @unchecked Sendable {
                 try hostGsDn.withUnsafeBytes { try dnGsDev.copyFromHost($0.baseAddress!, bytes: $0.count) }
                 try stream.synchronize()
 
-                expertBytes &+= UInt64(gateUpFp4LayerBytes + gateUpScLayerBytes + downFp4LayerBytes + downScLayerBytes + 256 * 3 * 4)
+                // Validate and replace a single resident layer at a time. The original
+                // scale buffers are released before allocating the next layer.
+                if let packer = expertScalePacker {
+                    do {
+                        if let packed = try packer.packExpertScales(gateUp: guScDev, down: dnScDev, stream: stream) {
+                            guScDev = packed.gateUp
+                            dnScDev = packed.down
+                            scaleLayout = .packed6
+                        }
+                    } catch CudaError.apiError(_, 2, _) {
+                        // Temporary buffers did not fit. Keep the original FP8 tables.
+                    }
+                }
+                expertBytes &+= UInt64(gateUpFp4LayerBytes + guScDev.byteCount + downFp4LayerBytes + dnScDev.byteCount + 256 * 3 * 4)
                 resCount += 1
                 backing = .vram(
                     gateUpFp4: guFp4Dev, gateUpScales: guScDev, gateUpGscale: guGsDev,
@@ -500,7 +518,7 @@ public final class Qwen4Weights: @unchecked Sendable {
             }
 
             let moe = MoENVFP4Weights(
-                experts: backing,
+                experts: backing, scaleLayout: scaleLayout,
                 moePreProj: try uploadStacked([
                     "\(p).mlp.gate.weight",
                     "\(p).mlp.shared_expert.gate_proj.weight",
@@ -521,6 +539,7 @@ public final class Qwen4Weights: @unchecked Sendable {
         }
 
         self.layers = builtLayers
+        self.packedExpertLayers = builtLayers.filter { $0.moe.scaleLayout == .packed6 }.count
         self.residentExpertLayers = resCount
         self.pinnedExpertLayers = pinCount
         self.vramBytesExperts = expertBytes

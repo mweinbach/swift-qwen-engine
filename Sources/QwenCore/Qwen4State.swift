@@ -172,7 +172,10 @@ public final class Qwen4State: @unchecked Sendable {
     public let moeGroupCount: CudaBuffer      // [tiles] U32
     public let moeGroupPairs: CudaBuffer      // [tiles, 8] U16, indexes up to 2,048 pairs
     public let moeDownPartial: CudaBuffer     // [maxBatch * 8, 2048] F32
-    internal let routedExperts: CudaBuffer    // unique experts across decode layers/steps
+    internal let routedExperts: CudaBuffer    // FP8 and packed scale reads across decode layers/steps
+    internal func expertCounter(for layout: ExpertScaleLayout) -> QwenDevicePtr {
+        routedExperts.offset(layout == .packed6 ? 4 : 0)
+    }
     public let moeInter: CudaBuffer           // [maxBatch, 8, 512] BF16
     public let sharedGate: CudaBuffer         // [maxBatch, 512] BF16
     public let sharedUp: CudaBuffer           // [maxBatch, 512] BF16
@@ -350,7 +353,7 @@ public final class Qwen4State: @unchecked Sendable {
         self.moeGroupCount = try allocS(tiles * 4)
         self.moeGroupPairs = try allocS(tiles * 8 * 2)
         self.moeDownPartial = try allocS(maxBatch * 8 * 2048 * 4)
-        self.routedExperts = try allocS(4)
+        self.routedExperts = try allocS(8)
         try routedExperts.zero(on: stream)
         self.moeInter = try allocS(maxBatch * 8 * 512 * 2)
         self.sharedGate = try allocS(maxBatch * 512 * 2)

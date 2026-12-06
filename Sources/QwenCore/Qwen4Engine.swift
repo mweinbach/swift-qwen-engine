@@ -269,6 +269,7 @@ public final class Qwen4Engine: @unchecked Sendable {
             maxResidentExpertLayers: maxResidentExpertLayers,
             reserveVramGiB: reserveVramGiB,
             plannedExtraVramGiB: estExtraGiB,
+            expertScalePacker: device.info.isRTXSparkN1X && ProcessInfo.processInfo.environment["QWEN_PACK_EXPERT_SCALES"] != "0" ? kernels : nil,
             onProgress: onProgress
         )
 
@@ -422,8 +423,11 @@ public final class Qwen4Engine: @unchecked Sendable {
             let li = state.linearIndexForLayer[l]
             let abDst = verifyMode ? state.gdnVerifyAB[li].ptr : state.gdnAB.ptr
             let qkvConvDst = verifyMode ? state.gdnVerifyQkv[li].ptr : state.gdnQkvConv.ptr
-            try kernels.linearBF16(cublas: cublas, w: gdn.inProjQkvZ.ptr, x: state.mixedIn.ptr, y: state.gdnQkvZ.ptr, m: 12_288, k: cfg.hiddenSize, t: t, stream: stream)
-            try kernels.linearBF16(cublas: cublas, w: gdn.inProjAB.ptr, x: state.mixedIn.ptr, y: abDst, m: 64, k: cfg.hiddenSize, t: t, yIsF32: true, stream: stream)
+            try kernels.deltaNetInputs(
+                cublas: cublas, wQkvZ: gdn.inProjQkvZ.ptr, wAB: gdn.inProjAB.ptr,
+                x: state.mixedIn.ptr, qkvZ: state.gdnQkvZ.ptr, ab: abDst,
+                hiddenDim: cfg.hiddenSize, t: t, stream: stream
+            )
 
             try kernels.causalConv1dSiluStrided(
                 x: state.gdnQkvZ.ptr,
@@ -579,7 +583,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                 groupCount: state.moeGroupCount.ptr,
                 groupPairs: state.moeGroupPairs.ptr,
                 totalPairs: t * 8,
-                routedExperts: verifyMode ? state.routedExperts.ptr : 0,
+                routedExperts: verifyMode ? state.expertCounter(for: moe.scaleLayout) : 0,
                 stream: stream
             )
             try kernels.nvfp4MoeGateUpSiluGrouped(
@@ -587,7 +591,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                 groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr,
                 gateUpFp4: guFp4Ptr, gateUpScales: guScPtr, gateUpGscale: guGsPtr,
                 outInter: state.moeInter.ptr,
-                t: t, stream: stream
+                t: t, scaleLayout: moe.scaleLayout, stream: stream
             )
             try kernels.nvfp4MoeDownGrouped(
                 inter: state.moeInter.ptr,
@@ -597,7 +601,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                 partialOut: state.moeDownPartial.ptr,
                 sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr,
                 out: state.moeOut.ptr,
-                hiddenDim: cfg.hiddenSize, t: t, stream: stream
+                hiddenDim: cfg.hiddenSize, t: t, scaleLayout: moe.scaleLayout, stream: stream
             )
         } else {
             try kernels.nvfp4MoeGateUpSilu(
@@ -605,7 +609,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                 gateUpFp4: guFp4Ptr, gateUpScales: guScPtr, gateUpGscale: guGsPtr,
                 outInter: state.moeInter.ptr,
                 hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t,
-                stream: stream
+                scaleLayout: moe.scaleLayout, stream: stream
             )
             try kernels.nvfp4MoeDownReduce(
                 inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr,
@@ -613,7 +617,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                 sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr,
                 out: state.moeOut.ptr,
                 hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t,
-                stream: stream
+                scaleLayout: moe.scaleLayout, stream: stream
             )
         }
 
@@ -1184,11 +1188,10 @@ public final class Qwen4Engine: @unchecked Sendable {
         let tEnd = DispatchTime.now().uptimeNanoseconds
         metrics.decodeMs = Double(tEnd &- tAfterPrefill) / 1_000_000.0
         let steps = useDF ? metrics.dflashSteps : max(0, state.seqLen - promptTokens.count)
-        let readsPerToken = weights.config.numLayers * weights.config.numExpertsPerTok
-        let reads = useDF ? try readRoutedExperts() + ungroupedVerifications * readsPerToken : steps * readsPerToken
         metrics.decodeWork.steps = steps
         metrics.decodeWork.sequences = steps
-        metrics.decodeWork.expertReads = reads
+        if useDF { try recordRoutedExperts(into: &metrics.decodeWork) }
+        recordSingleTokenExperts(steps: useDF ? ungroupedVerifications : steps, into: &metrics.decodeWork)
         metrics.decodeWork.outputTokens = max(0, metrics.generatedTokens - 1)
         try recordHeadCounts(into: &metrics.decodeWork)
 
@@ -1241,30 +1244,36 @@ public final class Qwen4Engine: @unchecked Sendable {
         }
         let inv = 1.0 / Double(iters)
 
-        // Detailed stage breakdown on 1 layer of each type + lm_head + commit
+        // Use event medians for the two large projection families. Rotate
+        // every resident weight table to avoid timing a single cached layer.
         let evA = try CudaEvent()
         let evB = try CudaEvent()
-        func timeGPU(_ body: () throws -> Void) throws -> Double {
-            try body() // 1 warmup
+        func timeGPU(repeats: Int = 8, samples: Int = 1, _ body: () throws -> Void) throws -> Double {
+            try body()
             try stream.synchronize()
-            if let g = try? CudaGraphExec.capture(on: stream, {
-                for _ in 0..<8 { try body() }
-            }) {
+            let graph = try? CudaGraphExec.capture(on: stream) {
+                for _ in 0..<repeats { try body() }
+            }
+            var times: [Double] = []
+            for _ in 0..<samples {
                 try evA.record(on: stream)
-                try g.launch(on: stream)
+                if let graph { try graph.launch(on: stream) }
+                else { for _ in 0..<repeats { try body() } }
                 try evB.record(on: stream)
                 try stream.synchronize()
-                return Double(try CudaEvent.elapsedMs(from: evA, to: evB)) / 8.0
+                times.append(Double(try CudaEvent.elapsedMs(from: evA, to: evB)) / Double(repeats))
             }
-            try evA.record(on: stream)
-            for _ in 0..<8 { try body() }
-            try evB.record(on: stream)
-            try stream.synchronize()
-            return Double(try CudaEvent.elapsedMs(from: evA, to: evB)) / 8.0
+            return times.sorted()[samples / 2]
+        }
+        func timeProjection<Layer>(_ layers: [Layer], _ body: (Layer) throws -> Void) throws -> Double {
+            guard !layers.isEmpty else { return 0 }
+            let total = try timeGPU(repeats: 1, samples: 5) {
+                for layer in layers { try body(layer) }
+            }
+            return total / Double(layers.count)
         }
 
         let cfg = weights.config
-        let hcDim = cfg.hcCount * cfg.hiddenSize
         let lwLin = weights.layers[0]
         let lwAttn = weights.layers[3]
 
@@ -1272,21 +1281,31 @@ public final class Qwen4Engine: @unchecked Sendable {
             try runHyperConnectionMix(hc: lwLin.attnHC, t: t, computeInject: true, skipNorm: true)
             try kernels.hcInjectAddRmsnorm(hyperStates: state.hyperStates.ptr, blockOut: state.mixerOut.ptr, injectLogits: state.injectLogits.ptr, nextNormW: lwLin.mlpHC.hcNorm.ptr, hcNormedOut: state.hcNormed.ptr, hcCount: cfg.hcCount, eps: cfg.rmsNormEps, t: t, stream: stream)
         }
-        let gdnLinMs: Double
+        let linear = weights.layers.compactMap { layer -> GatedDeltaNetWeights? in
+            if case let .linear(gdn) = layer.mixer { return gdn }
+            return nil
+        }
+        let gdnInputMs = try timeProjection(linear) { gdn in
+            try kernels.deltaNetInputs(
+                cublas: cublas, wQkvZ: gdn.inProjQkvZ.ptr, wAB: gdn.inProjAB.ptr,
+                x: state.mixedIn.ptr, qkvZ: state.gdnQkvZ.ptr, ab: state.gdnAB.ptr,
+                hiddenDim: cfg.hiddenSize, t: t, stream: stream
+            )
+        }
+        let gdnOutputMs = try timeProjection(linear) { gdn in
+            try kernels.linearBF16(cublas: cublas, w: gdn.outProj.ptr, x: state.gdnCoreOut.ptr,
+                                   y: state.mixerOut.ptr, m: cfg.hiddenSize, k: 4096, t: t, stream: stream)
+        }
+        let gdnLinMs = gdnInputMs + gdnOutputMs
         let gdnCoreMs: Double
         if case let .linear(gdn) = lwLin.mixer {
-            gdnLinMs = try timeGPU {
-                try kernels.linearBF16(cublas: cublas, w: gdn.inProjQkvZ.ptr, x: state.mixedIn.ptr, y: state.gdnQkvZ.ptr, m: 12_288, k: cfg.hiddenSize, t: t, stream: stream)
-                try kernels.linearBF16(cublas: cublas, w: gdn.inProjAB.ptr, x: state.mixedIn.ptr, y: state.gdnAB.ptr, m: 64, k: cfg.hiddenSize, t: t, yIsF32: true, stream: stream)
-                try kernels.linearBF16(cublas: cublas, w: gdn.outProj.ptr, x: state.gdnCoreOut.ptr, y: state.mixerOut.ptr, m: cfg.hiddenSize, k: 4096, t: t, stream: stream)
-            }
             gdnCoreMs = try timeGPU {
                 let abDst = verifyMode ? state.gdnVerifyAB[0].ptr : state.gdnAB.ptr
                 let qkvDst = verifyMode ? state.gdnVerifyQkv[0].ptr : state.gdnQkvConv.ptr
                 try kernels.causalConv1dSiluStrided(x: state.gdnQkvZ.ptr, convState: state.gdnConvStates[0].ptr, convSnaps: verifyMode ? state.gdnConvSnaps[0].ptr : 0, weight: gdn.conv1d.ptr, out: qkvDst, cDim: 8192, inStride: 12_288, tLen: t, kernelSize: 4, dilation: 1, stream: stream)
                 try kernels.gatedDeltaNetSplit4Fast(qkv: qkvDst, ab: abDst, aLog: gdn.aLog.ptr, dtBias: gdn.dtBias.ptr, state: state.gdnStates[0].ptr, readOnlyState: verifyMode, oRaw: state.gdnORaw.ptr, zBase: state.gdnQkvZ.ptr, zStride: 12_288, zOffset: 8192, normW: gdn.norm.ptr, out: state.gdnCoreOut.ptr, tLen: t, eps: cfg.rmsNormEps, stream: stream)
             }
-        } else { gdnLinMs = 0; gdnCoreMs = 0 }
+        } else { gdnCoreMs = 0 }
 
         let qsaMs: Double
         if case let .sparseAttn(qsa) = lwAttn.mixer {
@@ -1306,27 +1325,63 @@ public final class Qwen4Engine: @unchecked Sendable {
             try kernels.routerTopk8(logits: state.routerLogits.ptr, outIds: state.expertIds.ptr, outWeights: state.expertWeights.ptr, t: t, stream: stream)
             try kernels.sharedDownFast(wDown: moe.sharedDownProj.ptr, xInter: state.sharedGate.ptr, out: state.sharedOut.ptr, hiddenDim: cfg.hiddenSize, t: t, stream: stream)
         }
-        var moeNvfp4Ms = 0.0
-        if case let .vram(guFp4, guSc, guGs, dnFp4, dnSc, dnGs) = moe.experts {
-            moeNvfp4Ms = try timeGPU {
-                if t >= 2 && t <= 8 {
-                    try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: t * 8, stream: stream)
-                    try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: guFp4.ptr, gateUpScales: guSc.ptr, gateUpGscale: guGs.ptr, outInter: state.moeInter.ptr, t: t, stream: stream)
-                    try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: dnFp4.ptr, downScales: dnSc.ptr, downGscale: dnGs.ptr, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: t, stream: stream)
-                } else {
-                    try kernels.nvfp4MoeGateUpSilu(x: state.mixedIn.ptr, expertIds: state.expertIds.ptr, gateUpFp4: guFp4.ptr, gateUpScales: guSc.ptr, gateUpGscale: guGs.ptr, outInter: state.moeInter.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, stream: stream)
-                    try kernels.nvfp4MoeDownReduce(inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr, downFp4: dnFp4.ptr, downScales: dnSc.ptr, downGscale: dnGs.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, stream: stream)
-                }
+        // Hold layer 0's routes fixed for a reproducible reuse pattern. The
+        // gate measurement includes grouping, down includes the slot sum.
+        var ids = [Int32](repeating: 0, count: t * cfg.numExpertsPerTok)
+        try ids.withUnsafeMutableBytes { try state.expertIds.copyToHost($0.baseAddress!, bytes: $0.count) }
+        let resident = weights.layers.compactMap { layer -> MoENVFP4Weights? in
+            if case .vram = layer.moe.experts { return layer.moe }
+            return nil
+        }
+        let gateMs = try timeProjection(resident) { moe in
+            guard case let .vram(fp4, scales, global, _, _, _) = moe.experts else { return }
+            if t >= 2 && t <= 8 {
+                try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr,
+                    groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr,
+                    groupPairs: state.moeGroupPairs.ptr, totalPairs: t * 8, stream: stream)
+                try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr,
+                    groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: fp4.ptr,
+                    gateUpScales: scales.ptr, gateUpGscale: global.ptr, outInter: state.moeInter.ptr,
+                    t: t, scaleLayout: moe.scaleLayout, stream: stream)
+            } else {
+                try kernels.nvfp4MoeGateUpSilu(x: state.mixedIn.ptr, expertIds: state.expertIds.ptr,
+                    gateUpFp4: fp4.ptr, gateUpScales: scales.ptr, gateUpGscale: global.ptr,
+                    outInter: state.moeInter.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize,
+                    topK: cfg.numExpertsPerTok, t: t, scaleLayout: moe.scaleLayout, stream: stream)
             }
         }
+        let downMs = try timeProjection(resident) { moe in
+            guard case let .vram(_, _, _, fp4, scales, global) = moe.experts else { return }
+            if t >= 2 && t <= 8 {
+                try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr,
+                    groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr,
+                    expertWeights: state.expertWeights.ptr, downFp4: fp4.ptr, downScales: scales.ptr,
+                    downGscale: global.ptr, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr,
+                    sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize,
+                    t: t, scaleLayout: moe.scaleLayout, stream: stream)
+            } else {
+                try kernels.nvfp4MoeDownReduce(inter: state.moeInter.ptr, expertIds: state.expertIds.ptr,
+                    expertWeights: state.expertWeights.ptr, downFp4: fp4.ptr, downScales: scales.ptr,
+                    downGscale: global.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr,
+                    out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize,
+                    topK: cfg.numExpertsPerTok, t: t, scaleLayout: moe.scaleLayout, stream: stream)
+            }
+        }
+        let moeNvfp4Ms = gateMs + downMs
         let lmHeadMs = try timeGPU {
             try projectTargetHead(x: state.mixedIn.ptr, rows: t, greedy: true)
         }
         let commitMs = verifyMode ? (try timeGPU { try state.commitVerifySnapshotsFused(acceptedCount: min(t, 6), kernels: kernels, stream: stream) }) : 0.0
-        let _ = hcDim
+        let projectionSummary = String(format: """
+          Projection medians per layer, 5 sweeps
+            DeltaNet (%d layers)  input %.2f us | output %.2f us
+            Experts (%d resident layers, %d fixed routes)  gate/up %.2f us | down %.2f us
+        """, linear.count, gdnInputMs * 1000, gdnOutputMs * 1000,
+             resident.count, Set(ids).count, gateMs * 1000, downMs * 1000)
         return String(format: """
         [PROFILE T=%d verify=%@] Wall=%.2f ms | CPU_submit=%.2f ms | GPU=%.2f ms
-          Warm layer estimates (weights can be cached in L2)
+        \(projectionSummary)
+          Stage estimates (other stages may reuse cached weights)
           80x HC Mix+Inject:     %.2f ms (%.3f ms each)
           30x DeltaNet Linear:   %.2f ms (%.3f ms each)
           30x DeltaNet Conv+Rec: %.2f ms (%.3f ms each)

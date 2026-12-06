@@ -6,6 +6,7 @@ public struct DecodeWork: Sendable {
     public internal(set) var steps = 0
     public internal(set) var sequences = 0
     public internal(set) var expertReads = 0
+    public internal(set) var packedExpertReads = 0
     public internal(set) var outputTokens = 0
     public internal(set) var speculative = false
     public internal(set) var shortVerifications = 0
@@ -26,11 +27,11 @@ public struct DecodeWork: Sendable {
     /// proposals match, and the target emits the bonus token. Screening
     /// scores the initial k candidates exactly, then rechecks at least k
     /// candidates in refinement (one per winner, including the cutoff).
-    package static func idealDFlash2(layers: Int, expertsPerToken: Int, indexed: Bool) -> DecodeWork {
+    package static func idealDFlash2(layers: Int, expertsPerToken: Int, indexed: Bool, packedLayers: Int = 0) -> DecodeWork {
         let width = DFlash2Model.blockSize
         let proposals = DFlash2Model.numProposals
         var work = DecodeWork(steps: 1, sequences: 1, expertReads: layers * expertsPerToken,
-                              outputTokens: width, speculative: true,
+                              packedExpertReads: packedLayers * expertsPerToken, outputTokens: width, speculative: true,
                               verifiedPositions: width, acceptedProposals: proposals)
         if indexed {
             work.indexedTargetSteps = 1
@@ -59,12 +60,19 @@ public struct DecodeRoofline: Sendable {
 }
 
 extension Qwen4Engine {
-    /// Count sparse reads on the device while the graphs run. Read the
-    /// counter once per generation, never once per layer or decode step.
-    internal func readRoutedExperts() throws -> Int {
-        var count: UInt32 = 0
-        try state.routedExperts.copyToHost(&count, bytes: 4)
-        return Int(count)
+    /// Graphs count the two scale formats separately. A single host copy
+    /// at the end also covers batches whose active slot count changed.
+    internal func recordRoutedExperts(into work: inout DecodeWork) throws {
+        var counts = [UInt32](repeating: 0, count: 2)
+        try counts.withUnsafeMutableBytes { try state.routedExperts.copyToHost($0.baseAddress!, bytes: $0.count) }
+        work.expertReads += Int(counts[0]) + Int(counts[1])
+        work.packedExpertReads += Int(counts[1])
+    }
+
+    internal func recordSingleTokenExperts(steps: Int, into work: inout DecodeWork) {
+        let perLayer = steps * weights.config.numExpertsPerTok
+        work.expertReads += weights.config.numLayers * perLayer
+        work.packedExpertReads += weights.packedExpertLayers * perLayer
     }
 
     internal func recordHeadCounts(into work: inout DecodeWork) throws {
@@ -82,7 +90,8 @@ extension Qwen4Engine {
         guard dflash != nil else { return nil }
         let ideal = DecodeWork.idealDFlash2(layers: weights.config.numLayers,
                                              expertsPerToken: weights.config.numExpertsPerTok,
-                                             indexed: kernels.indexedHeadBytes > 0)
+                                             indexed: kernels.indexedHeadBytes > 0,
+                                             packedLayers: weights.packedExpertLayers)
         return decodeRoofline(for: ideal)
     }
 
@@ -106,6 +115,9 @@ extension Qwen4Engine {
         // and one global FP32 scale per matrix.
         let elements = cfg.hiddenSize * cfg.moeIntermediateSize
         let expert = 3 * (elements / 2 + elements / 16 + 4)
+        // Packed layers save two bits per scale even with the original
+        // BF16 projections. Only charge the saving to routes that used them.
+        let scaleSavings = 3 * (elements / 64) * work.packedExpertReads
         let recurrent = state.gdnStates.reduce(0) { $0 + $1.byteCount }
         // Ordinary decode reads and writes each sequence's recurrent state.
         // Verification reads it once more before replaying the accepted prefix.
@@ -136,7 +148,7 @@ extension Qwen4Engine {
         }
         return DecodeRoofline(
             peakGBs: bandwidth, targetBytes: target,
-            expertBytes: Double(expert) * Double(work.expertReads) / steps,
+            expertBytes: Double(expert * work.expertReads - scaleSavings) / steps,
             recurrentBytes: Double(recurrent * passes) * Double(work.sequences) / steps,
             draftBytes: draftBytes + headAdjustment(indexed: work.indexedDraftSteps, rows: work.draftRows),
             expertsPerLayer: Double(work.expertReads) / (steps * Double(cfg.numLayers)),

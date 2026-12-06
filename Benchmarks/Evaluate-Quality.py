@@ -167,10 +167,11 @@ def evaluate(engine, requests, models, speculative=True, full_weights=False, fre
     if len(done) == len(requests):
         return done
     env = os.environ.copy()
-    for name in ("QWEN_PACK_BF16", "QWEN_HEAD_INDEX", "QWEN_DRAFT_GAIN", "QWEN_PROMPT_LOOKUP"):
+    for name in ("QWEN_PACK_BF16", "QWEN_PACK_EXPERT_SCALES", "QWEN_HEAD_INDEX", "QWEN_DRAFT_GAIN", "QWEN_PROMPT_LOOKUP"):
         env.pop(name, None)
     if full_weights:
         env["QWEN_PACK_BF16"] = "0"
+        env["QWEN_PACK_EXPERT_SCALES"] = "0"
         env["QWEN_HEAD_INDEX"] = "0"
     start = time.monotonic()
     with log.open("ab") as err, results.open("ab") as output, subprocess.Popen(
@@ -299,7 +300,7 @@ def main():
     parser.add_argument("--per-suite", type=int, help="Run only the first N cases of each suite for a smoke test")
     parser.add_argument("--reference", type=int, metavar="N", default=0,
                         help="Also compare the last revision against greedy decoding with the original "
-                             "BF16 matrices and no DFlash2 on the first N cases of each suite")
+                             "BF16 matrices and FP8 scales, without DFlash2, on the first N cases of each suite")
     parser.add_argument("--report", type=Path, default=CACHE / "summary.json")
     parser.add_argument("--fresh", action="store_true", help="Generate new predictions even if cached")
     parser.add_argument("--require-identical", action="store_true",

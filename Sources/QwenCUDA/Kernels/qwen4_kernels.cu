@@ -260,6 +260,14 @@ extern "C" __global__ void bf16_gemv_f32(
     }
 }
 
+__device__ __forceinline__ float accumulate_bf16x8_pairs(uint4 wv, uint4 xv, float acc) {
+    acc += dot_bf16x2(wv.x, xv.x);
+    acc += dot_bf16x2(wv.y, xv.y);
+    acc += dot_bf16x2(wv.z, xv.z);
+    acc += dot_bf16x2(wv.w, xv.w);
+    return acc;
+}
+
 /// Small-M BF16 GEMV (256 threads per output row -> high occupancy when M <= 64).
 /// Launch: grid=(M, T, 1), block=(256, 1, 1).
 extern "C" __global__ void bf16_gemv_small_m_f32(
@@ -282,10 +290,7 @@ extern "C" __global__ void bf16_gemv_small_m_f32(
     for (uint32_t idx = tid * 4; idx + 3 < k_u32; idx += 1024) {
         uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + idx));
         uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_row + idx));
-        acc += dot_bf16x2(wv.x, xv.x);
-        acc += dot_bf16x2(wv.y, xv.y);
-        acc += dot_bf16x2(wv.z, xv.z);
-        acc += dot_bf16x2(wv.w, xv.w);
+        acc = accumulate_bf16x8_pairs(wv, xv, acc);
     }
 
     __shared__ float sm[8];
@@ -303,6 +308,49 @@ extern "C" __global__ void bf16_gemv_small_m_f32(
 // 2. Fused Native-Blackwell NVFP4 MoE Kernels (256 experts, top-8)
 // ============================================================================
 
+// A row of 128 positive FP8 scales often shares the same two leading
+// bits (01). Store the other six bits exactly. The loader uses the result
+// only if both scale tables of the entire layer passed the range check.
+// Each warp packs 128 bytes as 32 low words followed by 32 high bytes.
+extern "C" __global__ void pack_expert_scales(
+    const uint16_t* __restrict__ src, uint8_t* __restrict__ packed,
+    uint32_t* __restrict__ invalid, uint32_t rows
+) {
+    uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t a = src[row * 64u + lane];
+    uint32_t b = src[row * 64u + 32u + lane];
+    if (__any_sync(0xffffffffu, (((a ^ 0x4040u) | (b ^ 0x4040u)) & 0xc0c0u) != 0u)) {
+        if (lane == 0u) atomicExch(invalid, 1u);
+        return;
+    }
+    uint8_t* dst = packed + row * 96u;
+    // Keep the first two values in place. Use the spare two bits of each
+    // byte for the next two values, then store their two low nibbles.
+    reinterpret_cast<uint16_t*>(dst)[lane] = (a & 0x3f3fu) | ((b & 0x3030u) << 2);
+    dst[64u + lane] = (b & 15u) | ((b >> 4) & 0xf0u);
+}
+
+__device__ __forceinline__ uint16_t expert_scale_pair(
+    const uint8_t* scales, uint32_t pair, uint32_t stride
+) {
+    const uint16_t* words = reinterpret_cast<const uint16_t*>(scales);
+    if (stride == 128u) return __ldg(words + pair);
+    uint32_t lane = pair & 31u;
+    uint32_t lo = __ldg(words + lane);
+    if (pair < 32u) return (lo & 0x3f3fu) | 0x4040u;
+    uint32_t hi = __ldg(scales + 64u + lane);
+    return ((lo >> 2) & 0x3030u) | (hi & 15u) | ((hi & 0xf0u) << 4) | 0x4040u;
+}
+
+// The down projection uses four 32-scale output rows per scale group.
+__device__ __forceinline__ uint16_t down_scale_pair(
+    const uint8_t* scales, uint32_t row, uint32_t hlane, uint32_t stride
+) {
+    return expert_scale_pair(scales + (row >> 2) * stride, (row & 3u) * 16u + hlane, stride);
+}
+
 /// Fused NVFP4 gate_proj + up_proj + SiLU(gate) * up for all top_k active experts!
 /// v3: Caches x[t, 0..2047] ONCE in 4 KB shared memory + 128-bit uint4 (32-weight) loads!
 /// Launch: grid=(inter_dim / 4, top_k, T), block=(128, 1, 1) (4 warps/block, 1 warp/channel).
@@ -313,7 +361,8 @@ extern "C" __global__ void nvfp4_moe_gate_up_silu(
     const uint8_t* __restrict__ gate_up_scales,  // [256, 2*inter, hidden/16] UE4M3
     const float* __restrict__ gate_up_gscale,    // [256, 2] weight_scale_2 (gate, up)
     uint16_t* __restrict__ out_inter,            // [T, top_k, inter] BF16
-    uint32_t hidden_dim, uint32_t inter_dim, uint32_t top_k
+    uint32_t hidden_dim, uint32_t inter_dim, uint32_t top_k,
+    uint32_t scale_stride
 ) {
     uint32_t tid = threadIdx.x;
     uint32_t warp = tid >> 5;
@@ -335,11 +384,10 @@ extern "C" __global__ void nvfp4_moe_gate_up_silu(
         float u_gscale = gate_up_gscale[expert * 2 + 1];
 
         uint64_t exp_q_stride = (uint64_t)(2 * inter_dim) * 1024;
-        uint64_t exp_s_stride = (uint64_t)(2 * inter_dim) * 128;
         const uint4* g_q = reinterpret_cast<const uint4*>(gate_up_fp4 + (uint64_t)expert * exp_q_stride + (uint64_t)ch * 1024);
         const uint4* u_q = reinterpret_cast<const uint4*>(gate_up_fp4 + (uint64_t)expert * exp_q_stride + (uint64_t)(inter_dim + ch) * 1024);
-        const uint16_t* g_s = reinterpret_cast<const uint16_t*>(gate_up_scales + (uint64_t)expert * exp_s_stride + (uint64_t)ch * 128);
-        const uint16_t* u_s = reinterpret_cast<const uint16_t*>(gate_up_scales + (uint64_t)expert * exp_s_stride + (uint64_t)(inter_dim + ch) * 128);
+        const uint8_t* g_s = gate_up_scales + (expert * (2u * inter_dim) + ch) * scale_stride;
+        const uint8_t* u_s = g_s + inter_dim * scale_stride;
 
         float g_acc = 0.0f;
         float u_acc = 0.0f;
@@ -350,8 +398,8 @@ extern "C" __global__ void nvfp4_moe_gate_up_silu(
             uint4 gw = __ldg(g_q + idx);
             uint4 uw = __ldg(u_q + idx);
             float gs0, gs1, us0, us1;
-            fp8x2_to_f32x2(__ldg(g_s + idx), gs0, gs1);
-            fp8x2_to_f32x2(__ldg(u_s + idx), us0, us1);
+            fp8x2_to_f32x2(expert_scale_pair(g_s, idx, scale_stride), gs0, gs1);
+            fp8x2_to_f32x2(expert_scale_pair(u_s, idx, scale_stride), us0, us1);
 
             uint4 xa0 = sm_x[idx * 4 + 0];
             uint4 xb0 = sm_x[idx * 4 + 1];
@@ -1846,12 +1894,9 @@ extern "C" __global__ void bf16_gemv_2row_f32(
     }
 }
 
-__device__ __forceinline__ uint4 load_bf16_tile(
-    const uint4* __restrict__ raw, const uint32_t* __restrict__ packed,
-    const uint8_t* __restrict__ bases, uint32_t tile, uint32_t lane
+__device__ __forceinline__ uint4 unpack_bf16_tile(
+    const uint32_t* __restrict__ packed, uint32_t tile, uint32_t lane, uint32_t base
 ) {
-    uint32_t base = __ldg(bases + tile);
-    if (base == 255u) return __ldg(raw + tile * 32u + lane);
     const uint32_t* src = packed + tile * 96u;
     uint2 low = __ldg(reinterpret_cast<const uint2*>(src) + lane);
     uint32_t h = __ldg(src + 64u + lane);
@@ -1863,6 +1908,15 @@ __device__ __forceinline__ uint4 load_bf16_tile(
     w.z = (__byte_perm(low.y, r, 0x5140) & 0x87ff87ffu) + bias;
     w.w = (__byte_perm(low.y, r, 0x7362) & 0x87ff87ffu) + bias;
     return w;
+}
+
+__device__ __forceinline__ uint4 load_bf16_tile(
+    const uint4* __restrict__ raw, const uint32_t* __restrict__ packed,
+    const uint8_t* __restrict__ bases, uint32_t tile, uint32_t lane
+) {
+    uint32_t base = __ldg(bases + tile);
+    if (base == 255u) return __ldg(raw + tile * 32u + lane);
+    return unpack_bf16_tile(packed, tile, lane, base);
 }
 
 // ---- v3 Zero-Spill Compile-Time Unrolled HC & MoE Pre-Proj Helpers ----
@@ -3340,6 +3394,13 @@ extern "C" __global__ void qsa_attention_gated_batched(
 // 8. v3 Blackwell Zero-Spill High-BW Kernels (NVFP4 Down Fast, Fused HC+Norm, Skinny-M GEMM)
 // ============================================================================
 
+// Each uint4 spans four banks. Eight consecutive lanes read vectors
+// 0,4,...,28 of a tile. XOR bits 3 and 4 into the low two bits so the
+// eight reads use distinct bank groups while sequential stores still do too.
+__device__ __forceinline__ uint32_t moe_vector_slot(uint32_t i) {
+    return i ^ ((i >> 3) & 3u);
+}
+
 /// Fast NVFP4 down_proj + top-8 reduction + shared expert gate for inter_dim == 512, top_k == 8!
 /// Caches all 8 active experts' inter[8, 512] (8 KB) ONCE in SMEM, uses 16-lane half-warps with
 /// 128-bit uint4 (32 FP4 weights) + uint16_t (2 FP8 scales) per expert!
@@ -3354,7 +3415,7 @@ extern "C" __global__ void nvfp4_moe_down_reduce_fast(
     const uint16_t* __restrict__ shared_out,     // [T, hidden_dim] BF16 (nullable)
     const float* __restrict__ shared_gate,       // [T] F32 pre-sigmoid (nullable)
     uint16_t* __restrict__ out,                  // [T, hidden_dim] BF16
-    uint32_t hidden_dim
+    uint32_t hidden_dim, uint32_t scale_stride
 ) {
     uint32_t tid = threadIdx.x;
     uint32_t hwarp = tid >> 4;   // 0..7 (row within block)
@@ -3372,16 +3433,15 @@ extern "C" __global__ void nvfp4_moe_down_reduce_fast(
         sm_gs[tid] = down_gscale[e] * expert_weights[t * 8u + tid];
     }
     const uint4* inter_u4 = reinterpret_cast<const uint4*>(inter) + (uint64_t)t * 512u;
-    sm_inter[tid]        = __ldg(inter_u4 + tid);
-    sm_inter[tid + 128u] = __ldg(inter_u4 + tid + 128u);
-    sm_inter[tid + 256u] = __ldg(inter_u4 + tid + 256u);
-    sm_inter[tid + 384u] = __ldg(inter_u4 + tid + 384u);
+    sm_inter[moe_vector_slot(tid)]        = __ldg(inter_u4 + tid);
+    sm_inter[moe_vector_slot(tid + 128u)] = __ldg(inter_u4 + tid + 128u);
+    sm_inter[moe_vector_slot(tid + 256u)] = __ldg(inter_u4 + tid + 256u);
+    sm_inter[moe_vector_slot(tid + 384u)] = __ldg(inter_u4 + tid + 384u);
     __syncthreads();
 
     if (row >= hidden_dim) return;
 
     uint64_t exp_q_stride = (uint64_t)hidden_dim * 256ULL;
-    uint64_t exp_s_stride = (uint64_t)hidden_dim * 32ULL;
 
     float total_acc = 0.0f;
     #pragma unroll
@@ -3389,15 +3449,14 @@ extern "C" __global__ void nvfp4_moe_down_reduce_fast(
         uint32_t expert = sm_exp[slot];
         float gs = sm_gs[slot];
         const uint4* q_row = reinterpret_cast<const uint4*>(down_fp4 + (uint64_t)expert * exp_q_stride + (uint64_t)row * 256ULL);
-        const uint16_t* s_row = reinterpret_cast<const uint16_t*>(down_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * 32ULL);
 
         uint4 wv = __ldg(q_row + hlane);
         float s0, s1;
-        fp8x2_to_f32x2(__ldg(s_row + hlane), s0, s1);
+        fp8x2_to_f32x2(down_scale_pair(down_scales, expert * hidden_dim + row, hlane, scale_stride), s0, s1);
 
         uint32_t sm_off = slot * 64u + hlane * 4u;
-        float e0 = dot_fp4_block16_reg(wv.x, wv.y, sm_inter[sm_off + 0u], sm_inter[sm_off + 1u]);
-        float e1 = dot_fp4_block16_reg(wv.z, wv.w, sm_inter[sm_off + 2u], sm_inter[sm_off + 3u]);
+        float e0 = dot_fp4_block16_reg(wv.x, wv.y, sm_inter[moe_vector_slot(sm_off + 0u)], sm_inter[moe_vector_slot(sm_off + 1u)]);
+        float e1 = dot_fp4_block16_reg(wv.z, wv.w, sm_inter[moe_vector_slot(sm_off + 2u)], sm_inter[moe_vector_slot(sm_off + 3u)]);
         // Reduce per-slot before summing across slots -> BIT-EXACT match with grouped MoE down kernel!
         float slot_acc = fmaf(e0, s0, e1 * s1) * gs;
         slot_acc += __shfl_xor_sync(0xffffffffu, slot_acc, 8);
@@ -3805,24 +3864,56 @@ extern "C" __global__ void refine_head(
 // Preserve the exact per-lane FMA order and warp reduction of the uncompressed
 // skinny GEMM. All supported matrices have complete four-row blocks.
 template <int T>
+__device__ __forceinline__ void packed_bf16_accumulate(
+    float (&acc)[T], uint4 w, const uint4* __restrict__ x,
+    uint32_t n, uint32_t i, uint32_t lane, uint32_t t
+) {
+    #pragma unroll
+    for (int j = 0; j < T; ++j) {
+        if (j < (int)t) {
+            acc[j] = fma_bf16x8(w, __ldg(x + (j * n + i) * 32u + lane), acc[j]);
+        }
+    }
+}
+
+template <int T>
 __device__ __forceinline__ void packed_bf16_linear_impl(
     const uint4* __restrict__ raw, const uint32_t* __restrict__ packed,
     const uint4* __restrict__ x, void* __restrict__ y,
-    uint32_t m, uint32_t k, uint32_t t, uint32_t out_f32, float scale
+    uint32_t m, uint32_t k, uint32_t t, uint32_t out_f32, float scale, uint32_t block
 ) {
     uint32_t tid = threadIdx.x, lane = tid & 31u;
-    uint32_t row = blockIdx.x * 4u + (tid >> 5);
+    uint32_t row = block * 4u + (tid >> 5);
     uint32_t n = k >> 8;
     const uint8_t* bases = reinterpret_cast<const uint8_t*>(packed + m * n * 96u);
     float acc[T] = {};
-    #pragma unroll 8
-    for (uint32_t i = 0; i < n; ++i) {
-        uint4 w = load_bf16_tile(raw, packed, bases, row * n + i, lane);
-        #pragma unroll
-        for (int j = 0; j < T; ++j) {
-            if (j < (int)t) {
-                acc[j] = fma_bf16x8(w, __ldg(x + (j * n + i) * 32u + lane), acc[j]);
+    if (k == 4096u) {
+        // DeltaNet output rows contain 16 tiles. One aligned read covers
+        // four bases. If all high bits are clear, none can be the 255
+        // sentinel and the warp can issue the four reads without branching.
+        const auto* meta = reinterpret_cast<const uint32_t*>(bases) + row * 4u;
+        for (uint32_t i = 0; i < 16u; i += 4u) {
+            uint32_t word = __ldg(meta + (i >> 2));
+            if ((word & 0x80808080u) == 0u) {
+                #pragma unroll
+                for (uint32_t b = 0; b < 4u; ++b) {
+                    uint32_t base = (word >> (8u * b)) & 255u;
+                    uint4 w = unpack_bf16_tile(packed, row * 16u + i + b, lane, base);
+                    packed_bf16_accumulate(acc, w, x, 16u, i + b, lane, t);
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t b = 0; b < 4u; ++b) {
+                    uint4 w = load_bf16_tile(raw, packed, bases, row * 16u + i + b, lane);
+                    packed_bf16_accumulate(acc, w, x, 16u, i + b, lane, t);
+                }
             }
+        }
+    } else {
+        #pragma unroll 8
+        for (uint32_t i = 0; i < n; ++i) {
+            uint4 w = load_bf16_tile(raw, packed, bases, row * n + i, lane);
+            packed_bf16_accumulate(acc, w, x, n, i, lane, t);
         }
     }
     #pragma unroll
@@ -3837,15 +3928,53 @@ __device__ __forceinline__ void packed_bf16_linear_impl(
     }
 }
 
+__device__ __forceinline__ void packed_bf16_linear_dispatch(
+    const uint4* __restrict__ raw, const uint32_t* __restrict__ packed,
+    const uint4* __restrict__ x, void* __restrict__ y,
+    uint32_t m, uint32_t k, uint32_t t, uint32_t out_f32, float scale, uint32_t block
+) {
+    if (t == 1u) packed_bf16_linear_impl<1>(raw, packed, x, y, m, k, 1u, out_f32, scale, block);
+    else if (t == 8u) packed_bf16_linear_impl<8>(raw, packed, x, y, m, k, 8u, out_f32, scale, block);
+    else if (t == 4u) packed_bf16_linear_impl<4>(raw, packed, x, y, m, k, 4u, out_f32, scale, block);
+    else packed_bf16_linear_impl<8>(raw, packed, x, y, m, k, t, out_f32, scale, block);
+}
+
 extern "C" __global__ void packed_bf16_linear(
     const uint4* __restrict__ raw, const uint32_t* __restrict__ packed,
     const uint4* __restrict__ x, void* __restrict__ y,
     uint32_t m, uint32_t k, uint32_t t, uint32_t out_f32, float scale
 ) {
-    if (t == 1u) packed_bf16_linear_impl<1>(raw, packed, x, y, m, k, 1u, out_f32, scale);
-    else if (t == 8u) packed_bf16_linear_impl<8>(raw, packed, x, y, m, k, 8u, out_f32, scale);
-    else if (t == 4u) packed_bf16_linear_impl<4>(raw, packed, x, y, m, k, 4u, out_f32, scale);
-    else packed_bf16_linear_impl<8>(raw, packed, x, y, m, k, t, out_f32, scale);
+    packed_bf16_linear_dispatch(raw, packed, x, y, m, k, t, out_f32, scale, blockIdx.x);
+}
+
+// Both DeltaNet inputs consume the same 2048 BF16 activations. Put the
+// small A/B projection first so its last blocks overlap the large QKVZ read.
+// Each 128-thread block handles the same eight partial sums as the original
+// 256-thread small-M GEMV, in two rounds. The FP32 reduction tree is unchanged.
+extern "C" __global__ void gdn_packed_input(
+    const uint4* __restrict__ raw, const uint32_t* __restrict__ packed,
+    const uint4* __restrict__ ab_weights, const uint4* __restrict__ x,
+    uint16_t* __restrict__ qkvz, float* __restrict__ ab, uint32_t t
+) {
+    uint32_t block = blockIdx.x;
+    if (block < 64u * t) {
+        uint32_t lane = threadIdx.x & 31u;
+        __shared__ float sums[8];
+        #pragma unroll
+        for (uint32_t i = threadIdx.x; i < 256u; i += 128u) {
+            uint4 wv = __ldg(ab_weights + (block & 63u) * 256u + i);
+            uint4 xv = __ldg(x + (block >> 6) * 256u + i);
+            float sum = warp_reduce_sum(accumulate_bf16x8_pairs(wv, xv, 0.0f));
+            if (lane == 0u) sums[i >> 5] = sum;
+        }
+        __syncthreads();
+        if (threadIdx.x < 32u) {
+            float sum = warp_reduce_sum(lane < 8u ? sums[lane] : 0.0f);
+            if (lane == 0u) ab[block] = sum;
+        }
+        return;
+    }
+    packed_bf16_linear_dispatch(raw, packed, x, qkvz, 12288u, 2048u, t, 0u, 1.0f, block - 64u * t);
 }
 
 // ============================================================================
@@ -3898,25 +4027,18 @@ extern "C" __global__ void moe_build_expert_groups(
     }
 }
 
-// Each uint4 spans four banks. Eight consecutive lanes read vectors
-// 0,4,...,28 of a tile. XOR bits 3 and 4 into the low two bits so the
-// eight reads use distinct bank groups while sequential stores still do too.
-__device__ __forceinline__ uint32_t moe_vector_slot(uint32_t i) {
-    return i ^ ((i >> 3) & 3u);
-}
-
 template <int CNT_MAX>
 __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
     const uint4* __restrict__ x_u4,
     const uint16_t* __restrict__ pairs,
     const uint4* __restrict__ g_q,
     const uint4* __restrict__ u_q,
-    const uint16_t* __restrict__ g_s,
-    const uint16_t* __restrict__ u_s,
+    const uint8_t* __restrict__ g_s,
+    const uint8_t* __restrict__ u_s,
     float g_gscale, float u_gscale,
     uint16_t* __restrict__ out_inter,
     uint4 sm_x[8][128],
-    uint32_t ch, uint32_t cnt
+    uint32_t scale_stride, uint32_t ch, uint32_t cnt
 ) {
     uint32_t tid = threadIdx.x;
     uint32_t lane = tid & 31;
@@ -3941,8 +4063,8 @@ __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
         uint4 gw = __ldg(g_q + idx);
         uint4 uw = __ldg(u_q + idx);
         float gs0, gs1, us0, us1;
-        fp8x2_to_f32x2(__ldg(g_s + idx), gs0, gs1);
-        fp8x2_to_f32x2(__ldg(u_s + idx), us0, us1);
+        fp8x2_to_f32x2(expert_scale_pair(g_s, idx, scale_stride), gs0, gs1);
+        fp8x2_to_f32x2(expert_scale_pair(u_s, idx, scale_stride), us0, us1);
 
         // Finish one 16-weight group across the tokens before decoding
         // the next. This bounds the live FP4 conversions per thread and
@@ -3980,7 +4102,7 @@ __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
 /// Grouped NVFP4 MoE Gate/Up/SiLU: reads each unique expert's 1.125 MiB weights ONCE across all tokens sharing it!
 /// 8 warps/block = 8 output channels/block -> halves SMEM x loads & block launches!
 /// Launch: grid=(64, tile capacity, 1), block=(256, 1, 1).
-extern "C" __global__ void __launch_bounds__(256, 4) nvfp4_moe_gate_up_silu_grouped(
+extern "C" __global__ void __launch_bounds__(256, 3) nvfp4_moe_gate_up_silu_grouped(
     const uint16_t* __restrict__ x,              // [T, 2048] BF16
     const int32_t* __restrict__ group_expert,    // [tiles]
     const uint32_t* __restrict__ group_count,    // [tiles]
@@ -3988,7 +4110,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) nvfp4_moe_gate_up_silu_grou
     const uint8_t* __restrict__ gate_up_fp4,     // [256, 1024, 1024]
     const uint8_t* __restrict__ gate_up_scales,  // [256, 1024, 128]
     const float* __restrict__ gate_up_gscale,    // [256, 2]
-    uint16_t* __restrict__ out_inter             // [T * 8, 512] BF16
+    uint16_t* __restrict__ out_inter,            // [T * 8, 512] BF16
+    uint32_t scale_stride
 ) {
     uint32_t g = blockIdx.y;
     uint32_t cnt = group_count[g];
@@ -4004,21 +4127,20 @@ extern "C" __global__ void __launch_bounds__(256, 4) nvfp4_moe_gate_up_silu_grou
     float u_gscale = gate_up_gscale[expert * 2u + 1u];
 
     const uint64_t exp_q_stride = 1024ULL * 1024ULL;
-    const uint64_t exp_s_stride = 1024ULL * 128ULL;
     const uint4* g_q = reinterpret_cast<const uint4*>(gate_up_fp4 + (uint64_t)expert * exp_q_stride + (uint64_t)ch * 1024ULL);
     const uint4* u_q = reinterpret_cast<const uint4*>(gate_up_fp4 + (uint64_t)expert * exp_q_stride + (uint64_t)(512u + ch) * 1024ULL);
-    const uint16_t* g_s = reinterpret_cast<const uint16_t*>(gate_up_scales + (uint64_t)expert * exp_s_stride + (uint64_t)ch * 128ULL);
-    const uint16_t* u_s = reinterpret_cast<const uint16_t*>(gate_up_scales + (uint64_t)expert * exp_s_stride + (uint64_t)(512u + ch) * 128ULL);
+    const uint8_t* g_s = gate_up_scales + (expert * 1024u + ch) * scale_stride;
+    const uint8_t* u_s = g_s + 512u * scale_stride;
     const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
 
     if (cnt == 1u) {
-        nvfp4_moe_gate_up_grouped_impl<1>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, 1u);
+        nvfp4_moe_gate_up_grouped_impl<1>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, scale_stride, ch, 1u);
     } else if (cnt == 2u) {
-        nvfp4_moe_gate_up_grouped_impl<2>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, 2u);
+        nvfp4_moe_gate_up_grouped_impl<2>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, scale_stride, ch, 2u);
     } else if (cnt <= 4u) {
-        nvfp4_moe_gate_up_grouped_impl<4>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, cnt);
+        nvfp4_moe_gate_up_grouped_impl<4>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, scale_stride, ch, cnt);
     } else {
-        nvfp4_moe_gate_up_grouped_impl<8>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, cnt);
+        nvfp4_moe_gate_up_grouped_impl<8>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, scale_stride, ch, cnt);
     }
 }
 
@@ -4032,22 +4154,18 @@ __device__ __forceinline__ void nvfp4_moe_down_grouped_impl(
     uint32_t row, uint32_t hidden_dim, uint32_t cnt
 ) {
     uint32_t hlane = threadIdx.x & 15u;
-    // Split the same two groups here before the half-warp reduction.
-    float acc[CNT_MAX] = {};
+    // The staging step pads short groups to CNT_MAX with a valid pair.
+    // Every lane can do the same work. Only real pairs publish results.
+    const uint32_t off = hlane * 4u;
+    float acc[CNT_MAX];
     #pragma unroll
     for (int k = 0; k < CNT_MAX; ++k) {
-        if (k < (int)cnt) {
-            uint32_t off = hlane * 4u;
-            acc[k] = dot_fp4_block16_reg(wv.x, wv.y, sm_inter[k][moe_vector_slot(off + 0u)], sm_inter[k][moe_vector_slot(off + 1u)]);
-        }
+        acc[k] = dot_fp4_block16_reg(wv.x, wv.y, sm_inter[k][moe_vector_slot(off)], sm_inter[k][moe_vector_slot(off + 1u)]);
     }
     #pragma unroll
     for (int k = 0; k < CNT_MAX; ++k) {
-        if (k < (int)cnt) {
-            uint32_t off = hlane * 4u;
-            float e1 = dot_fp4_block16_reg(wv.z, wv.w, sm_inter[k][moe_vector_slot(off + 2u)], sm_inter[k][moe_vector_slot(off + 3u)]);
-            acc[k] = fmaf(acc[k], s0, e1 * s1) * sm_gs[k];
-        }
+        float e1 = dot_fp4_block16_reg(wv.z, wv.w, sm_inter[k][moe_vector_slot(off + 2u)], sm_inter[k][moe_vector_slot(off + 3u)]);
+        acc[k] = fmaf(acc[k], s0, e1 * s1) * sm_gs[k];
     }
     constexpr uint32_t group = 16 / CNT_MAX;
     float sum = warp_sum_rows<CNT_MAX, 16>(acc, hlane);
@@ -4056,10 +4174,10 @@ __device__ __forceinline__ void nvfp4_moe_down_grouped_impl(
         partial_out[(uint64_t)sm_pairs[k] * hidden_dim + row] = sum;
 }
 
-/// Grouped NVFP4 MoE Down-Proj: reads each unique expert's 0.5625 MiB down weights ONCE across all tokens sharing it!
-/// 16 half-warps/block = 16 output rows/block -> halves SMEM inter loads & block launches!
-/// Launch: grid=(128, tile capacity, 1), block=(256, 1, 1).
-extern "C" __global__ void nvfp4_moe_down_grouped(
+// Blocks own 16 rows and walk the compact list of expert tiles. The grid
+// can be smaller than the worst-case capacity, even during graph replay.
+// A zero count ends the list. A full list has no sentinel.
+extern "C" __global__ void __launch_bounds__(256, 5) nvfp4_moe_down_grouped(
     const uint16_t* __restrict__ inter,          // [T * 8, 512] BF16
     const int32_t* __restrict__ group_expert,    // [tiles]
     const uint32_t* __restrict__ group_count,    // [tiles]
@@ -4069,55 +4187,55 @@ extern "C" __global__ void nvfp4_moe_down_grouped(
     const uint8_t* __restrict__ down_scales,     // [256, 2048, 32]
     const float* __restrict__ down_gscale,       // [256]
     float* __restrict__ partial_out,             // [T * 8, 2048] F32
-    uint32_t hidden_dim
+    uint32_t hidden_dim, uint32_t capacity, uint32_t scale_stride
 ) {
-    uint32_t g = blockIdx.y;
-    uint32_t cnt = group_count[g];
-    if (cnt == 0u) return;
-
     uint32_t tid = threadIdx.x;
-    uint32_t hwarp = tid >> 4;
     uint32_t hlane = tid & 15u;
-    uint32_t row = blockIdx.x * 16u + hwarp;
-    uint32_t expert = (uint32_t)group_expert[g];
+    uint32_t row = blockIdx.x * 16u + (tid >> 4);
+    const uint4* inter_u4 = reinterpret_cast<const uint4*>(inter);
 
     __shared__ uint16_t sm_pairs[8];
     __shared__ float sm_gs[8];
-    __shared__ uint4 sm_inter[8][64]; // 8 KB
+    __shared__ uint4 sm_inter[8][64];
 
-    if (tid < cnt) {
-        uint16_t p = group_pairs[g * 8u + tid];
-        sm_pairs[tid] = p;
-        sm_gs[tid] = down_gscale[expert] * expert_weights[p];
-    }
+    for (uint32_t g = blockIdx.y; g < capacity; g += gridDim.y) {
+        uint32_t cnt = group_count[g];
+        if (cnt == 0u) return;
+        // All warps must finish reading the previous tile before reuse.
+        if (g >= gridDim.y) __syncthreads();
+        uint32_t expert = (uint32_t)group_expert[g];
+        uint32_t slots = cnt > 4u ? 8u : (cnt == 3u ? 4u : cnt);
+        const uint16_t* pairs = group_pairs + g * 8u;
+        if (tid < slots) {
+            uint16_t p = pairs[tid < cnt ? tid : 0u];
+            sm_pairs[tid] = p;
+            sm_gs[tid] = down_gscale[expert] * expert_weights[p];
+        }
+        for (uint32_t i = tid; i < slots * 64u; i += 256u) {
+            uint32_t k = i >> 6;
+            uint32_t kk = i & 63u;
+            uint32_t pair = pairs[k < cnt ? k : 0u];
+            sm_inter[k][moe_vector_slot(kk)] = __ldg(inter_u4 + pair * 64u + kk);
+        }
+        __syncthreads();
+        if (row >= hidden_dim) continue;
 
-    const uint4* inter_u4 = reinterpret_cast<const uint4*>(inter);
-    uint32_t total_u4 = cnt * 64u;
-    for (uint32_t i = tid; i < total_u4; i += 256u) {
-        uint32_t k = i >> 6;
-        uint32_t kk = i & 63u;
-        sm_inter[k][moe_vector_slot(kk)] = __ldg(inter_u4 + (uint64_t)group_pairs[g * 8u + k] * 64u + kk);
-    }
-    __syncthreads();
+        const uint64_t exp_q_stride = (uint64_t)hidden_dim * 256ULL;
+        const uint4* q_row = reinterpret_cast<const uint4*>(down_fp4 + (uint64_t)expert * exp_q_stride + (uint64_t)row * 256ULL);
 
-    if (row >= hidden_dim) return;
-    uint64_t exp_q_stride = (uint64_t)hidden_dim * 256ULL;
-    uint64_t exp_s_stride = (uint64_t)hidden_dim * 32ULL;
-    const uint4* q_row = reinterpret_cast<const uint4*>(down_fp4 + (uint64_t)expert * exp_q_stride + (uint64_t)row * 256ULL);
-    const uint16_t* s_row = reinterpret_cast<const uint16_t*>(down_scales + (uint64_t)expert * exp_s_stride + (uint64_t)row * 32ULL);
+        uint4 wv = __ldg(q_row + hlane);
+        float s0, s1;
+        fp8x2_to_f32x2(down_scale_pair(down_scales, expert * hidden_dim + row, hlane, scale_stride), s0, s1);
 
-    uint4 wv = __ldg(q_row + hlane);
-    float s0, s1;
-    fp8x2_to_f32x2(__ldg(s_row + hlane), s0, s1);
-
-    if (cnt == 1u) {
-        nvfp4_moe_down_grouped_impl<1>(sm_inter, sm_pairs, sm_gs, wv, s0, s1, partial_out, row, hidden_dim, 1u);
-    } else if (cnt == 2u) {
-        nvfp4_moe_down_grouped_impl<2>(sm_inter, sm_pairs, sm_gs, wv, s0, s1, partial_out, row, hidden_dim, 2u);
-    } else if (cnt <= 4u) {
-        nvfp4_moe_down_grouped_impl<4>(sm_inter, sm_pairs, sm_gs, wv, s0, s1, partial_out, row, hidden_dim, cnt);
-    } else {
-        nvfp4_moe_down_grouped_impl<8>(sm_inter, sm_pairs, sm_gs, wv, s0, s1, partial_out, row, hidden_dim, cnt);
+        if (cnt == 1u) {
+            nvfp4_moe_down_grouped_impl<1>(sm_inter, sm_pairs, sm_gs, wv, s0, s1, partial_out, row, hidden_dim, 1u);
+        } else if (cnt == 2u) {
+            nvfp4_moe_down_grouped_impl<2>(sm_inter, sm_pairs, sm_gs, wv, s0, s1, partial_out, row, hidden_dim, 2u);
+        } else if (cnt <= 4u) {
+            nvfp4_moe_down_grouped_impl<4>(sm_inter, sm_pairs, sm_gs, wv, s0, s1, partial_out, row, hidden_dim, cnt);
+        } else {
+            nvfp4_moe_down_grouped_impl<8>(sm_inter, sm_pairs, sm_gs, wv, s0, s1, partial_out, row, hidden_dim, cnt);
+        }
     }
 }
 
