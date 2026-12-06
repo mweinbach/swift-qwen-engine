@@ -1,25 +1,27 @@
 # RTX Spark quality regression results
 
-**No changed answers or token sequences in 2,322 paired questions.** We compared the initial Spark engine (`413a1d2`), the first decode optimization (`7c7349e`) and the newer CUDA kernels (`a978c21`). Each build generated 71,824 tokens with DFlash2. All three produced the same token sequence on every question, including the questions they missed. No correct answer became incorrect, and no incorrect answer became correct.
+**All four builds produced identical answers and token streams on 2,322 questions.** Each generated 71,824 tokens with DFlash2, including reasoning. No correct answer became incorrect, and no incorrect answer became correct.
 
-The tests ran locally on the 6,144-core RTX Spark N1X under Windows ARM64 with Swift 6.4.2 and the same Qwen4-35B-A3B NVFP4 target and DFlash2 checkpoints. We checked that each build used the Swift and CUDA sources from the named commit. The [machine-readable report](Quality-Results.json) records source and prompt hashes, scores, per-suite output hashes and paired counts.
+We ran the new CUDA kernels and verified prompt lookup (`807e583`) on a 6,144-core RTX Spark N1X under Windows ARM64 with Swift 6.4.2. We compared the fresh predictions with cached outputs from the initial Spark engine (`413a1d2`), the first decode optimization (`7c7349e`) and the previous CUDA kernels (`a978c21`). All used the same Qwen4-35B-A3B NVFP4 target and DFlash2 checkpoints. The [machine-readable report](Quality-Results.json) records the source and prompt hashes, scores, per-suite token hashes and paired counts.
 
 ## Accuracy with DFlash2
 
-| Test | Original | First optimization | New kernels | Accuracy | Unparseable | At token cap |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ARC-Challenge | 1,105/1,172 | 1,105/1,172 | 1,105/1,172 | 94.3% | 4 | 152 |
-| BBH five-object logic | 157/250 | 157/250 | 157/250 | 62.8% | 24 | 28 |
-| CRUXEval-O | 381/800 | 381/800 | 381/800 | 47.6% | 248 | 98 |
-| GSM8K sample | 98/100 | 98/100 | 98/100 | 98.0% | 0 | 0 |
+| Test | Correct per build | Accuracy | Identical token streams | Unparseable | At token cap |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| ARC-Challenge | 1,105/1,172 | 94.3% | 1,172/1,172 | 4 | 152 |
+| BBH five-object logic | 157/250 | 62.8% | 250/250 | 24 | 28 |
+| CRUXEval-O | 381/800 | 47.6% | 800/800 | 248 | 98 |
+| GSM8K sample | 98/100 | 98.0% | 100/100 | 0 | 0 |
 
-The last three columns are the same across builds. The cap and formatting counts overlap. On the logic set, 24 responses hit the cap before a readable choice. On the Python set, 248 responses failed the single-literal rule, including 98 that reached the cap. Explanatory prose was a common cause. The strict code score includes these formatting failures.
+The cap and formatting counts overlap. On the logic set, 24 responses hit the cap before a readable choice. On the Python set, 248 responses failed the single-literal rule, including 98 that reached the cap. Explanatory prose was a common cause. The strict code score includes these formatting failures.
 
-The result supports output preservation for these deterministic prompts. It leaves other prompts, stochastic sampling, longer contexts and agreement with other inference implementations untested. The separate [performance checks](../README.md#dflash2-peak-and-measured-speed) include a 3,129-token prompt, prefix restoration and multiple simultaneous requests.
+These comparisons cover deterministic generation on the specified prompts. They cannot establish equivalence for arbitrary prompts, sampling distributions or other inference implementations. Separate [performance checks](../README.md#dflash2-peak-and-measured-speed) cover a 3,129-token prompt, prefix restoration and simultaneous requests. A report edit exercised both successful and rejected lookups. Qwen accepted 150 of 154 proposals from the prompt and reproduced the greedy token sequence exactly.
+
+The two most recent builds did different amounts of verification work. On CRUXEval-O, the number of verification blocks rose from 9,435 to 9,533. A reused continuation can diverge earlier than a neural draft, even though Qwen still produces the same output. A block count alone does not measure speed because a successful lookup skips the neural draft.
 
 ## Independent greedy check
 
-On the optimized build we repeated 100 questions, 25 per suite, with the drafter, lossless BF16 packing and vocabulary screening all disabled. The plain greedy run recorded zero speculative verification passes. All **100 final answers and all 5,756 generated tokens** matched the default DFlash2 run on those same questions. These 100 questions are a subset of the 2,322 above.
+On `807e583` we repeated 100 questions, 25 per suite, with DFlash2, prompt lookup, lossless BF16 packing and vocabulary screening all disabled. The plain greedy run recorded zero speculative verification passes. All **100 final answers and all 5,756 generated tokens** matched the default DFlash2 run on those same questions. These 100 questions are a subset of the 2,322 above.
 
 ## How the comparison works
 
@@ -41,7 +43,7 @@ The runner preserves final answers and hashes the complete emitted token ID sequ
 Use Python 3.12 or later, Swift 6.3 or later, Git with the named commits available and the normal CUDA prerequisites. The default checkpoint directories are `~/models/Qwen4-35B-A3B-NVFP4` and `~/models/Qwen4-35B-A3B-Dflash2`. Pass `--model` and `--dflash-dir` to override them. Build only revisions you trust.
 
 ```powershell
-python Benchmarks/Evaluate-Quality.py --revisions 413a1d2 7c7349e a978c21 --reference 25 --require-identical
+python Benchmarks/Evaluate-Quality.py --revisions 413a1d2 7c7349e a978c21 807e583 --reference 25 --require-identical
 ```
 
 The first revision is the baseline. Pass `worktree` as the last revision to evaluate local edits. `--reference 25` also checks the first 25 questions per suite from the last revision with DFlash2, the packed BF16 cache and the vocabulary index disabled. The NVFP4 expert weights are unchanged. Use `--per-suite 2` for a short smoke test. The `--require-identical` flag returns a failing status on any token difference after writing the report. Run `python Benchmarks/test_quality.py` for the offline parser and regression checks.

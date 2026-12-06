@@ -1,0 +1,157 @@
+{
+  "device": "NVIDIA RTX Spark N1X (6144 cores, Windows ARM64)",
+  "cuda_driver": "13.5",
+  "swift": "6.4.2",
+  "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+  "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+  "previous": "2b3e22c725fe",
+  "current": "807e583a08e5",
+  "context": 8192,
+  "peak_gb_s": 300.8,
+  "ideal_full_draft_tok_s": 513.3,
+  "samples": "Decode tokens/s after prefill, in run order. Exclude the first run in each list for the warm median.",
+  "cases": {
+    "peak": {
+      "AR": {
+        "previous": [61.1, 60.9, 61.1, 61.1, 60.9],
+        "current": [61.1, 61.0, 60.9, 61.1],
+        "previous_limit": 78.8,
+        "current_limit": 78.8
+      },
+      "DFlash2": {
+        "previous": [300.4, 303.3, 302.9, 303.9, 300.8],
+        "current": [354.3, 354.1, 356.8, 356.6],
+        "previous_limit": 456.6,
+        "current_limit": 529.0,
+        "current_full_draft": [306.5, 308.3, 309.4, 308.2],
+        "current_full_draft_limit": 456.6,
+        "current_lookup_steps": 29
+      },
+      "token_digests": [
+        "d3c98fa23177f08c"
+      ]
+    },
+    "copy": {
+      "AR": {
+        "previous": [57.9, 59.3, 58.9, 58.8],
+        "current": [59.7, 60.1, 59.9, 59.8],
+        "previous_limit": 78.3,
+        "current_limit": 78.3
+      },
+      "DFlash2": {
+        "previous": [244.4, 250.6, 247.6, 249.1],
+        "current": [272.7, 275.1, 276.4, 275.1],
+        "previous_limit": 357.4,
+        "current_limit": 382.8,
+        "current_full_draft": [250.1, 255.5, 253.7, 254.4],
+        "current_full_draft_limit": 357.4,
+        "current_lookup_steps": 22
+      },
+      "token_digests": [
+        "2b625fc667db25bf"
+      ]
+    },
+    "math": {
+      "AR": {
+        "previous": [60.4, 60.6, 60.6, 60.4, 60.3, 60.4],
+        "current": [60.5, 60.9, 60.8, 60.5, 60.9, 61.0],
+        "previous_limit": 78.3,
+        "current_limit": 78.3
+      },
+      "DFlash2": {
+        "previous": [179.5, 182.5, 181.5, 181.9, 180.7, 181.0],
+        "current": [180.3, 183.8, 182.8, 183.5, 183.7, 183.8],
+        "previous_limit": 254.0,
+        "current_limit": 254.0
+      },
+      "token_digests": [
+        "bcc340ddc4470b19"
+      ]
+    },
+    "code": {
+      "AR": {
+        "previous": [60.7, 61.1, 61.0, 61.0, 60.8, 60.9],
+        "current": [60.9, 60.4, 60.7, 60.7, 61.2, 60.9],
+        "previous_limit": 78.8,
+        "current_limit": 78.8
+      },
+      "DFlash2": {
+        "previous": [167.3, 171.7, 170.4, 171.1, 171.3, 171.2],
+        "current": [169.7, 171.7, 171.3, 170.8, 173.2, 172.9],
+        "previous_limit": 239.3,
+        "current_limit": 239.3
+      },
+      "token_digests": [
+        "402f95246314934d"
+      ]
+    },
+    "prose": {
+      "AR": {
+        "previous": [60.5, 61.1, 60.9, 60.7, 61.0, 60.9],
+        "current": [60.9, 61.3, 61.3, 61.1, 61.3, 61.5],
+        "previous_limit": 78.8,
+        "current_limit": 78.8
+      },
+      "DFlash2": {
+        "previous": [81.6, 82.7, 82.6, 82.9, 83.0, 82.1],
+        "current": [82.2, 84.0, 84.0, 84.0, 83.8, 84.0],
+        "previous_limit": 113.6,
+        "current_limit": 113.6
+      },
+      "token_digests": [
+        "720568d3654cb3fd"
+      ]
+    },
+    "long": {
+      "AR": {
+        "previous": [50.9, 50.5, 50.4, 50.0],
+        "current": [51.5, 51.3, 51.3, 51.6],
+        "previous_limit": 78.8,
+        "current_limit": 78.8
+      },
+      "DFlash2": {
+        "previous": [128.3, 133.7, 133.3, 133.0],
+        "current": [139.2, 143.2, 144.6, 142.2],
+        "previous_limit": 225.4,
+        "current_limit": 225.4
+      },
+      "prefill_tok_s": {
+        "previous": [828.4, 839.8, 831.0, 844.2],
+        "current": [1028.5, 1024.7, 1016.3, 1016.9]
+      },
+      "token_digests": [
+        "20cea7c3e031a65"
+      ]
+    },
+    "batch": {
+      "B1": {
+        "previous": [191.0, 198.5, 197.0, 197.5],
+        "current": [192.5, 202.0, 201.6, 202.1],
+        "previous_limit": 279.7,
+        "current_limit": 279.7
+      },
+      "B4": {
+        "previous": [158.3, 160.6, 161.2, 160.0],
+        "current": [161.2, 162.9, 164.1, 163.7],
+        "previous_limit": 209.0,
+        "current_limit": 209.0
+      },
+      "B8": {
+        "previous": [220.3, 224.4, 225.1, 225.4],
+        "current": [224.7, 229.0, 228.7, 228.2],
+        "previous_limit": 297.5,
+        "current_limit": 297.5
+      },
+      "token_digests": [
+        "95b9599726faa508",
+        "86fde2a0c88cb582",
+        "3feac328c1a2c323",
+        "b44cbf26491012b1",
+        "73f4d8fdcb173bee",
+        "b54e4f670c904a20",
+        "e2c03bebca15e7f0",
+        "af5b8fc3c6231aa6"
+      ]
+    }
+  }
+}
