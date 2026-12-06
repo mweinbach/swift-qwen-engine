@@ -1,8 +1,8 @@
 # RTX Spark quality regression results
 
-**All four builds produced identical answers and token streams on 2,322 questions.** Each generated 71,824 tokens with DFlash2, including reasoning. No correct answer became incorrect, and no incorrect answer became correct.
+**The optimized expert and DeltaNet projections preserved all 2,322 answers and all 71,824 generated tokens, including reasoning.** All five builds produced the same token streams with DFlash2. No question changed grade.
 
-We ran the new CUDA kernels and verified prompt lookup (`807e583`) on a 6,144-core RTX Spark N1X under Windows ARM64 with Swift 6.4.2. We compared the fresh predictions with cached outputs from the initial Spark engine (`413a1d2`), the first decode optimization (`7c7349e`) and the previous CUDA kernels (`a978c21`). All used the same Qwen4-35B-A3B NVFP4 target and DFlash2 checkpoints. The [machine-readable report](Quality-Results.json) records the source and prompt hashes, scores, per-suite token hashes and paired counts.
+We ran `26bff78` on a 6,144-core RTX Spark N1X under Windows ARM64 with Swift 6.4.2. The engine fused DeltaNet input projections and packed the FP8 expert scales losslessly in 35 of 40 layers. We compared fresh predictions with cached outputs from the initial Spark engine (`413a1d2`), the first decode optimization (`7c7349e`), the grouped expert update (`a978c21`) and the previous engine with verified text reuse (`807e583`). All used the same Qwen4-35B-A3B NVFP4 target and DFlash2 checkpoints. The [machine-readable report](Quality-Results.json) records the source and prompt hashes, scores, per-suite token hashes and paired counts.
 
 ## Accuracy with DFlash2
 
@@ -17,11 +17,11 @@ The cap and formatting counts overlap. On the logic set, 24 responses hit the ca
 
 These comparisons cover deterministic generation on the specified prompts. They cannot establish equivalence for arbitrary prompts, sampling distributions or other inference implementations. Separate [performance checks](../README.md#dflash2-peak-and-measured-speed) cover a 3,129-token prompt, prefix restoration and simultaneous requests. A report edit exercised both successful and rejected lookups. Qwen accepted 150 of 154 proposals from the prompt and reproduced the greedy token sequence exactly.
 
-The two most recent builds did different amounts of verification work. On CRUXEval-O, the number of verification blocks rose from 9,435 to 9,533. A reused continuation can diverge earlier than a neural draft, even though Qwen still produces the same output. A block count alone does not measure speed because a successful lookup skips the neural draft.
+The previous and optimized engines (`807e583` and `26bff78`) verified the same number of DFlash2 blocks on every question, 15,424 blocks in total. Both used the same drafting policy.
 
 ## Independent greedy check
 
-On `807e583` we repeated 100 questions, 25 per suite, with DFlash2, prompt lookup, lossless BF16 packing and vocabulary screening all disabled. The plain greedy run recorded zero speculative verification passes. All **100 final answers and all 5,756 generated tokens** matched the default DFlash2 run on those same questions. These 100 questions are a subset of the 2,322 above.
+On `26bff78` we repeated 100 questions, 25 per suite, with DFlash2, prompt lookup, BF16 packing, expert scale packing and vocabulary screening disabled. The plain greedy run recorded zero speculative verification passes. All **100 final answers and all 5,756 generated tokens** matched the default DFlash2 run on those same questions. These 100 questions are a subset of the 2,322 above.
 
 ## How the comparison works
 
@@ -43,9 +43,9 @@ The runner preserves final answers and hashes the complete emitted token ID sequ
 Use Python 3.12 or later, Swift 6.3 or later, Git with the named commits available and the normal CUDA prerequisites. The default checkpoint directories are `~/models/Qwen4-35B-A3B-NVFP4` and `~/models/Qwen4-35B-A3B-Dflash2`. Pass `--model` and `--dflash-dir` to override them. Build only revisions you trust.
 
 ```powershell
-python Benchmarks/Evaluate-Quality.py --revisions 413a1d2 7c7349e a978c21 807e583 --reference 25 --require-identical
+python Benchmarks/Evaluate-Quality.py --revisions 413a1d2 7c7349e a978c21 807e583 26bff78 --reference 25 --require-identical
 ```
 
-The first revision is the baseline. Pass `worktree` as the last revision to evaluate local edits. `--reference 25` also checks the first 25 questions per suite from the last revision with DFlash2, the packed BF16 cache and the vocabulary index disabled. The NVFP4 expert weights are unchanged. Use `--per-suite 2` for a short smoke test. The `--require-identical` flag returns a failing status on any token difference after writing the report. Run `python Benchmarks/test_quality.py` for the offline parser and regression checks.
+The first revision is the baseline. Pass `worktree` as the last revision to evaluate local edits. `--reference 25` also checks the first 25 questions per suite from the last revision with DFlash2, the packed BF16 cache, expert scale packing and the vocabulary index disabled. The greedy reference uses the checkpoint's FP8 scales and the same NVFP4 expert weights. Use `--per-suite 2` for a short smoke test. The `--require-identical` flag returns a failing status on any token difference after writing the report. Run `python Benchmarks/test_quality.py` for the offline parser and regression checks.
 
 Data, builds and resumable predictions stay under `.build/quality/`. `summary.json` contains scores, token hashes, matching counts and IDs of changed grades. The cache key includes source and request hashes, mode, model paths, file sizes and modification times. Use `--fresh` to bypass cached predictions after changing the hardware, compiler or driver.

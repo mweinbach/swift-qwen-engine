@@ -4,28 +4,30 @@
   "swift": "6.4.2",
   "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
   "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
-  "previous": "2b3e22c725fe",
-  "current": "807e583a08e5",
+  "previous": "6ca50176d900",
+  "current": "26bff78f3757",
   "context": 8192,
   "peak_gb_s": 300.8,
-  "ideal_full_draft_tok_s": 513.3,
-  "samples": "Decode tokens/s after prefill, in run order. Exclude the first run in each list for the warm median.",
+  "ideal_full_draft_tok_s": 514.8,
+  "samples": "Decode tokens/s after prefill, in run order. Warm medians exclude the first sample of four. Full draft disables prompt lookup on both builds.",
   "cases": {
     "peak": {
       "AR": {
-        "previous": [61.1, 60.9, 61.1, 61.1, 60.9],
-        "current": [61.1, 61.0, 60.9, 61.1],
+        "previous": [61.7, 61.4, 61.4, 61.2],
+        "current": [62.2, 62.1, 62.0, 61.8],
         "previous_limit": 78.8,
-        "current_limit": 78.8
+        "current_limit": 79.0
       },
       "DFlash2": {
-        "previous": [300.4, 303.3, 302.9, 303.9, 300.8],
-        "current": [354.3, 354.1, 356.8, 356.6],
-        "previous_limit": 456.6,
-        "current_limit": 529.0,
-        "current_full_draft": [306.5, 308.3, 309.4, 308.2],
-        "current_full_draft_limit": 456.6,
-        "current_lookup_steps": 29
+        "previous": [353.6, 359.2, 358.9, 357.7],
+        "current": [364.0, 365.5, 367.0, 368.3],
+        "previous_limit": 529.0,
+        "current_limit": 532.2,
+        "current_lookup_steps": 29,
+        "previous_full_draft": [306.1, 309.2, 309.2, 308.7],
+        "previous_full_draft_limit": 456.6,
+        "current_full_draft": [310.8, 312.6, 316.3, 312.9],
+        "current_full_draft_limit": 459.0
       },
       "token_digests": [
         "d3c98fa23177f08c"
@@ -33,19 +35,21 @@
     },
     "copy": {
       "AR": {
-        "previous": [57.9, 59.3, 58.9, 58.8],
-        "current": [59.7, 60.1, 59.9, 59.8],
+        "previous": [59.6, 59.8, 60.0, 59.8],
+        "current": [60.4, 60.7, 60.5, 60.3],
         "previous_limit": 78.3,
-        "current_limit": 78.3
+        "current_limit": 78.6
       },
       "DFlash2": {
-        "previous": [244.4, 250.6, 247.6, 249.1],
-        "current": [272.7, 275.1, 276.4, 275.1],
-        "previous_limit": 357.4,
-        "current_limit": 382.8,
-        "current_full_draft": [250.1, 255.5, 253.7, 254.4],
-        "current_full_draft_limit": 357.4,
-        "current_lookup_steps": 22
+        "previous": [271.9, 277.4, 276.6, 275.3],
+        "current": [279.0, 283.7, 282.4, 277.2],
+        "previous_limit": 382.8,
+        "current_limit": 386.7,
+        "current_lookup_steps": 22,
+        "previous_full_draft": [250.5, 254.5, 255.3, 253.9],
+        "previous_full_draft_limit": 357.4,
+        "current_full_draft": [256.3, 260.0, 260.5, 257.4],
+        "current_full_draft_limit": 360.7
       },
       "token_digests": [
         "2b625fc667db25bf"
@@ -53,16 +57,16 @@
     },
     "math": {
       "AR": {
-        "previous": [60.4, 60.6, 60.6, 60.4, 60.3, 60.4],
-        "current": [60.5, 60.9, 60.8, 60.5, 60.9, 61.0],
+        "previous": [60.4, 61.0, 61.0, 60.7],
+        "current": [61.3, 61.6, 61.4, 61.6],
         "previous_limit": 78.3,
-        "current_limit": 78.3
+        "current_limit": 78.5
       },
       "DFlash2": {
-        "previous": [179.5, 182.5, 181.5, 181.9, 180.7, 181.0],
-        "current": [180.3, 183.8, 182.8, 183.5, 183.7, 183.8],
+        "previous": [180.3, 184.5, 184.0, 183.1],
+        "current": [183.2, 188.0, 187.4, 186.7],
         "previous_limit": 254.0,
-        "current_limit": 254.0
+        "current_limit": 256.3
       },
       "token_digests": [
         "bcc340ddc4470b19"
@@ -70,16 +74,16 @@
     },
     "code": {
       "AR": {
-        "previous": [60.7, 61.1, 61.0, 61.0, 60.8, 60.9],
-        "current": [60.9, 60.4, 60.7, 60.7, 61.2, 60.9],
+        "previous": [59.8, 61.6, 60.8, 60.8],
+        "current": [62.0, 62.3, 62.2, 61.9],
         "previous_limit": 78.8,
-        "current_limit": 78.8
+        "current_limit": 79.0
       },
       "DFlash2": {
-        "previous": [167.3, 171.7, 170.4, 171.1, 171.3, 171.2],
-        "current": [169.7, 171.7, 171.3, 170.8, 173.2, 172.9],
+        "previous": [167.5, 173.7, 171.1, 171.6],
+        "current": [171.3, 177.3, 176.1, 176.8],
         "previous_limit": 239.3,
-        "current_limit": 239.3
+        "current_limit": 241.3
       },
       "token_digests": [
         "402f95246314934d"
@@ -87,16 +91,16 @@
     },
     "prose": {
       "AR": {
-        "previous": [60.5, 61.1, 60.9, 60.7, 61.0, 60.9],
-        "current": [60.9, 61.3, 61.3, 61.1, 61.3, 61.5],
+        "previous": [61.5, 61.8, 61.3, 61.2],
+        "current": [61.9, 62.4, 62.1, 61.9],
         "previous_limit": 78.8,
-        "current_limit": 78.8
+        "current_limit": 79.0
       },
       "DFlash2": {
-        "previous": [81.6, 82.7, 82.6, 82.9, 83.0, 82.1],
-        "current": [82.2, 84.0, 84.0, 84.0, 83.8, 84.0],
+        "previous": [83.2, 84.0, 83.8, 84.0],
+        "current": [82.9, 85.1, 85.0, 85.1],
         "previous_limit": 113.6,
-        "current_limit": 113.6
+        "current_limit": 114.5
       },
       "token_digests": [
         "720568d3654cb3fd"
@@ -104,20 +108,20 @@
     },
     "long": {
       "AR": {
-        "previous": [50.9, 50.5, 50.4, 50.0],
-        "current": [51.5, 51.3, 51.3, 51.6],
+        "previous": [51.7, 51.3, 51.9, 51.4],
+        "current": [52.0, 52.3, 52.1, 51.9],
         "previous_limit": 78.8,
-        "current_limit": 78.8
+        "current_limit": 79.0
       },
       "DFlash2": {
-        "previous": [128.3, 133.7, 133.3, 133.0],
-        "current": [139.2, 143.2, 144.6, 142.2],
+        "previous": [139.8, 144.8, 144.4, 143.8],
+        "current": [140.8, 147.0, 147.3, 146.0],
         "previous_limit": 225.4,
-        "current_limit": 225.4
+        "current_limit": 227.3
       },
       "prefill_tok_s": {
-        "previous": [828.4, 839.8, 831.0, 844.2],
-        "current": [1028.5, 1024.7, 1016.3, 1016.9]
+        "previous": [1034.8, 1059.3, 1050.8, 1019.7],
+        "current": [1032.3, 1050.0, 1045.7, 1045.3]
       },
       "token_digests": [
         "20cea7c3e031a65"
@@ -125,22 +129,22 @@
     },
     "batch": {
       "B1": {
-        "previous": [191.0, 198.5, 197.0, 197.5],
-        "current": [192.5, 202.0, 201.6, 202.1],
+        "previous": [196.3, 202.5, 202.1, 202.1],
+        "current": [198.3, 203.5, 205.1, 205.5],
         "previous_limit": 279.7,
-        "current_limit": 279.7
+        "current_limit": 282.1
       },
       "B4": {
-        "previous": [158.3, 160.6, 161.2, 160.0],
-        "current": [161.2, 162.9, 164.1, 163.7],
+        "previous": [161.3, 162.7, 163.5, 164.0],
+        "current": [163.0, 165.4, 165.5, 165.2],
         "previous_limit": 209.0,
-        "current_limit": 209.0
+        "current_limit": 210.8
       },
       "B8": {
-        "previous": [220.3, 224.4, 225.1, 225.4],
-        "current": [224.7, 229.0, 228.7, 228.2],
+        "previous": [225.7, 227.5, 228.6, 229.1],
+        "current": [228.2, 232.2, 231.8, 232.0],
         "previous_limit": 297.5,
-        "current_limit": 297.5
+        "current_limit": 300.8
       },
       "token_digests": [
         "95b9599726faa508",
@@ -152,6 +156,84 @@
         "e2c03bebca15e7f0",
         "af5b8fc3c6231aa6"
       ]
+    }
+  },
+  "current_allocated_gib": 25.82,
+  "previous_allocated_gib": 26.23,
+  "current_packed_expert_layers": 35,
+  "current_expert_scale_savings_mib": 420,
+  "previous_ideal_full_draft_tok_s": 513.3,
+  "profile": {
+    "method": "Each of seven profile runs warms up the full target, then measures a forward pass with CUDA events over five iterations. Each projection value is the median of five sweeps of all resident layers, divided by layer count. The sweeps reuse the first layer's routing decisions. Gate/up includes grouping and down includes the final reduction. The prior release ran the same timing harness with its original projection calls. All seven profile runs contribute to the medians.",
+    "T1": {
+      "fixed_experts": 8,
+      "forward_gpu_ms": {
+        "previous": [15.93, 15.96, 16.13, 16.1, 16.55, 16.21, 15.99],
+        "current": [15.7, 15.73, 15.85, 15.75, 15.88, 15.83, 15.79]
+      },
+      "deltanet_input_us": {
+        "previous": [139.67, 139.92, 143.43, 142.68, 141.53, 141.77, 139.31],
+        "current": [135.28, 136.19, 134.0, 134.72, 134.7, 134.2, 135.31]
+      },
+      "deltanet_output_us": {
+        "previous": [48.93, 49.05, 50.77, 49.33, 50.74, 49.46, 49.8],
+        "current": [48.5, 48.71, 48.52, 48.06, 49.38, 48.03, 48.69]
+      },
+      "expert_gate_up_us": {
+        "previous": [35.08, 35.52, 35.91, 36.22, 35.59, 35.53, 35.53],
+        "current": [34.44, 34.06, 34.13, 34.13, 34.55, 34.13, 34.73]
+      },
+      "expert_down_us": {
+        "previous": [19.54, 19.74, 19.93, 19.84, 19.92, 19.72, 19.71],
+        "current": [19.53, 19.45, 19.43, 19.58, 19.58, 19.4, 19.56]
+      }
+    },
+    "T8": {
+      "fixed_experts": 31,
+      "forward_gpu_ms": {
+        "previous": [24.71, 24.94, 24.92, 24.91, 24.99, 25.03, 24.97],
+        "current": [24.2, 24.11, 24.16, 24.19, 24.2, 24.29, 24.3]
+      },
+      "deltanet_input_us": {
+        "previous": [145.26, 144.4, 146.33, 146.51, 149.24, 147.9, 144.15],
+        "current": [140.57, 140.61, 142.53, 140.82, 140.83, 140.87, 142.53]
+      },
+      "deltanet_output_us": {
+        "previous": [50.64, 50.67, 51.85, 51.1, 51.3, 50.83, 50.74],
+        "current": [48.97, 48.79, 48.78, 48.84, 48.86, 48.71, 49.66]
+      },
+      "expert_gate_up_us": {
+        "previous": [138.06, 138.98, 141.58, 139.78, 140.45, 139.78, 137.96],
+        "current": [132.8, 132.71, 135.38, 133.27, 132.86, 132.89, 135.84]
+      },
+      "expert_down_us": {
+        "previous": [74.53, 74.51, 75.21, 75.45, 75.92, 75.37, 74.44],
+        "current": [67.7, 67.58, 67.61, 67.86, 67.29, 67.75, 68.3]
+      }
+    },
+    "weight_payload": {
+      "method": "Count each unique weight and its scale or tile metadata once per sweep, including the original BF16 data where exponent packing is unavailable. A/B stays in BF16. These are useful bytes, excluding activations, cache effects and repeated loads.",
+      "expert_layers": 40,
+      "previous_packed_expert_layers": 0,
+      "current_packed_expert_layers": 35,
+      "bytes_per_expert": {
+        "original": 1769484,
+        "packed": 1720332
+      },
+      "deltanet_layers": 30,
+      "deltanet_across_all_layers": {
+        "qkvz": {
+          "tiles": 2949120,
+          "unpacked_tiles": 73174,
+          "bytes": 1144777472
+        },
+        "ab_bytes": 7864320,
+        "output": {
+          "tiles": 983040,
+          "unpacked_tiles": 19210,
+          "bytes": 380929280
+        }
+      }
     }
   }
 }

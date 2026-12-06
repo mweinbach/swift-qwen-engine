@@ -3,7 +3,8 @@
     "413a1d208299": "4858e228cf4ec4d240edb520b1213ee2385c88c781d86af88161930afc692662",
     "7c7349e9ad10": "c90037dd521c48551fa676eb1deabea2e783eeeb1ee0178feb8192e836250124",
     "a978c21a021e": "a083914885779082071aaa22d486ad015aec4d3d96be53fd92e78a6dd2cc8d40",
-    "807e583a08e5": "8496c084315b6ee5b6f991e37cb097a712ea851d41bd81de86d1e37410c675ef"
+    "807e583a08e5": "8496c084315b6ee5b6f991e37cb097a712ea851d41bd81de86d1e37410c675ef",
+    "26bff78f3757": "f22f934c6bfa65d91fee5fd3dd2eff00ee89a8666c8d230d87c8c8e0d451f7d8"
   },
   "request_sha256": "8d0b94741dab4f472963b5c728ebf648fe09d9c5c84099d965a4df98af7abceb",
   "dflash2": {
@@ -47,6 +48,20 @@
         "improvements": []
       },
       "807e583a08e5": {
+        "n": 1172,
+        "correct": 1105,
+        "accuracy": 94.283,
+        "unparsed": 4,
+        "reached_limit": 152,
+        "generated_tokens": 4599,
+        "verification_blocks": 1698,
+        "token_sha256": "f37d236384f1c070411ffa4a39a0fccca8a90ed5d57b1143c6c6ad6ec87d2eb0",
+        "identical_tokens": 1172,
+        "identical_answers": 1172,
+        "regressions": [],
+        "improvements": []
+      },
+      "26bff78f3757": {
         "n": 1172,
         "correct": 1105,
         "accuracy": 94.283,
@@ -113,6 +128,20 @@
         "identical_answers": 250,
         "regressions": [],
         "improvements": []
+      },
+      "26bff78f3757": {
+        "n": 250,
+        "correct": 157,
+        "accuracy": 62.8,
+        "unparsed": 24,
+        "reached_limit": 28,
+        "generated_tokens": 809,
+        "verification_blocks": 364,
+        "token_sha256": "e7d1bc24cfee70446efeb9d3dddc2341a176f7c035eeb6d8fde678c3a1fff7be",
+        "identical_tokens": 250,
+        "identical_answers": 250,
+        "regressions": [],
+        "improvements": []
       }
     },
     "crux": {
@@ -155,6 +184,20 @@
         "improvements": []
       },
       "807e583a08e5": {
+        "n": 800,
+        "correct": 381,
+        "accuracy": 47.625,
+        "unparsed": 248,
+        "reached_limit": 98,
+        "generated_tokens": 45115,
+        "verification_blocks": 9533,
+        "token_sha256": "2af702e84d9cfd9fa28692a7f8f6a5c38026115b42decca2352959571146d19c",
+        "identical_tokens": 800,
+        "identical_answers": 800,
+        "regressions": [],
+        "improvements": []
+      },
+      "26bff78f3757": {
         "n": 800,
         "correct": 381,
         "accuracy": 47.625,
@@ -221,6 +264,20 @@
         "identical_answers": 100,
         "regressions": [],
         "improvements": []
+      },
+      "26bff78f3757": {
+        "n": 100,
+        "correct": 98,
+        "accuracy": 98.0,
+        "unparsed": 0,
+        "reached_limit": 0,
+        "generated_tokens": 21301,
+        "verification_blocks": 3829,
+        "token_sha256": "cc5f2a9b1c8eec72573123a16d21bc4ecff472284cdaa6b4904dfb8b93e40631",
+        "identical_tokens": 100,
+        "identical_answers": 100,
+        "regressions": [],
+        "improvements": []
       }
     }
   },
@@ -236,7 +293,7 @@
         "verification_blocks": 0,
         "token_sha256": "d2bc7bf3d7a0afdd540bdee489d673f09842123d1ba8bc81b83cef92fbadb925"
       },
-      "807e583a08e5": {
+      "26bff78f3757": {
         "n": 25,
         "correct": 24,
         "accuracy": 96.0,
@@ -262,7 +319,7 @@
         "verification_blocks": 0,
         "token_sha256": "d3cc515178d310cf5f5fb4b7ea08b987e25005d2f8fdfa126a82797457f4d1a4"
       },
-      "807e583a08e5": {
+      "26bff78f3757": {
         "n": 25,
         "correct": 18,
         "accuracy": 72.0,
@@ -288,7 +345,7 @@
         "verification_blocks": 0,
         "token_sha256": "3f0bb77ff8b11def39fae366dea43d37105eb3daadfebc5b9a08a680ccea3cac"
       },
-      "807e583a08e5": {
+      "26bff78f3757": {
         "n": 25,
         "correct": 15,
         "accuracy": 60.0,
@@ -314,7 +371,7 @@
         "verification_blocks": 0,
         "token_sha256": "3b8ad97d706608c0cc15e6cdedc983d3d8a9c04c7b9b61a19bf6c48a3159cb08"
       },
-      "807e583a08e5": {
+      "26bff78f3757": {
         "n": 25,
         "correct": 25,
         "accuracy": 100.0,
