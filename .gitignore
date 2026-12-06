@@ -1,0 +1,10 @@
+/target
+/.build
+/Vendor
+/Qwen4-35B-A3B-FP8
+/Qwen4-35B-A3B-NVFP4
+/Qwen4-35B-A3B-Dflash2
+*.q4bin
+*.q4bin.tmp
+*.cubin
+*.png
