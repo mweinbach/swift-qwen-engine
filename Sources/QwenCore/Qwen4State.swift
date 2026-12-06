@@ -135,7 +135,7 @@ public final class Qwen4State: @unchecked Sendable {
     public let qsaGate: CudaBuffer            // [maxBatch, 4096] BF16
     public let qsaIdxQ: CudaBuffer            // [maxBatch, 512] BF16
     public let qsaIdxScores: CudaBuffer       // [maxBatch, maxGroups] F32
-    public let qsaTopkGroups: CudaBuffer      // [maxBatch, 512] I32
+    public let qsaTopkGroups: CudaBuffer      // [maxBatch, maxGroups] I32
     public let qsaAttnOut: CudaBuffer         // [maxBatch, 4096] BF16
 
     // CUDA Graph metadata + Single-Kernel Snapshot & Replay Commit Pointer Tables
@@ -168,10 +168,11 @@ public final class Qwen4State: @unchecked Sendable {
     public let routerLogits: CudaBuffer       // [maxBatch, 256] F32
     public let expertIds: CudaBuffer          // [maxBatch, 8] I32
     public let expertWeights: CudaBuffer      // [maxBatch, 8] F32
-    public let moeGroupExpert: CudaBuffer     // [64] I32
-    public let moeGroupCount: CudaBuffer      // [64] U32
-    public let moeGroupPairs: CudaBuffer      // [64 * 8] U8
-    public let moeDownPartial: CudaBuffer     // [8 * 8, 2048] F32 (512 KiB, L2 resident!)
+    public let moeGroupExpert: CudaBuffer     // [tiles] I32
+    public let moeGroupCount: CudaBuffer      // [tiles] U32
+    public let moeGroupPairs: CudaBuffer      // [tiles, 8] U16, indexes up to 2,048 pairs
+    public let moeDownPartial: CudaBuffer     // [maxBatch * 8, 2048] F32
+    internal let routedExperts: CudaBuffer    // unique experts across decode layers/steps
     public let moeInter: CudaBuffer           // [maxBatch, 8, 512] BF16
     public let sharedGate: CudaBuffer         // [maxBatch, 512] BF16
     public let sharedUp: CudaBuffer           // [maxBatch, 512] BF16
@@ -192,6 +193,22 @@ public final class Qwen4State: @unchecked Sendable {
     public let hostLogits: PinnedBuffer       // [16, 248320] F32
     public let hostArgmax: PinnedBuffer       // [16] U32
 
+    // A long prompt can enqueue another chunk before the previous H2D
+    // transfers have run. Wait only for these copies, not the decoder tail.
+    private let prefillUploaded: CudaEvent
+    private var pendingUpload = false
+
+    internal func markPrefillUpload(on stream: CudaStream) throws {
+        try prefillUploaded.record(on: stream)
+        pendingUpload = true
+    }
+
+    internal func waitForPrefillUpload() throws {
+        guard pendingUpload else { return }
+        try prefillUploaded.synchronize()
+        pendingUpload = false
+    }
+
     public let kvAndStateBytes: UInt64
     public let scratchBytes: UInt64
 
@@ -199,6 +216,7 @@ public final class Qwen4State: @unchecked Sendable {
     public let attnIndexForLayer: [Int]       // length 40 (-1 if linear_attn)
 
     public init(maxSeqLen: Int = 32_768, maxBatch: Int = 256, stream: CudaStream) throws {
+        self.prefillUploaded = try CudaEvent()
         self.maxSeqLen = maxSeqLen
         self.maxBatch = maxBatch
         self.maxGroups = max(512, (maxSeqLen + 3) / 4)
@@ -299,7 +317,7 @@ public final class Qwen4State: @unchecked Sendable {
         self.qsaGate = try allocS(maxBatch * 4096 * 2)
         self.qsaIdxQ = try allocS(maxBatch * 512 * 2)
         self.qsaIdxScores = try allocS(maxBatch * self.maxGroups * 4)
-        self.qsaTopkGroups = try allocS(maxBatch * 512 * 4)
+        self.qsaTopkGroups = try allocS(maxBatch * self.maxGroups * 4)
         self.qsaAttnOut = try allocS(maxBatch * 4096 * 2)
 
         self.stepPosDev = try allocS(4)
@@ -327,10 +345,13 @@ public final class Qwen4State: @unchecked Sendable {
         self.routerLogits = try allocS(maxBatch * 256 * 4)
         self.expertIds = try allocS(maxBatch * 8 * 4)
         self.expertWeights = try allocS(maxBatch * 8 * 4)
-        self.moeGroupExpert = try allocS(64 * 4)
-        self.moeGroupCount = try allocS(64 * 4)
-        self.moeGroupPairs = try allocS(64 * 8)
-        self.moeDownPartial = try allocS(8 * 8 * 2048 * 4)
+        let tiles = BlackwellKernels.moeTileCapacity(tokens: min(256, maxBatch))
+        self.moeGroupExpert = try allocS(tiles * 4)
+        self.moeGroupCount = try allocS(tiles * 4)
+        self.moeGroupPairs = try allocS(tiles * 8 * 2)
+        self.moeDownPartial = try allocS(maxBatch * 8 * 2048 * 4)
+        self.routedExperts = try allocS(4)
+        try routedExperts.zero(on: stream)
         self.moeInter = try allocS(maxBatch * 8 * 512 * 2)
         self.sharedGate = try allocS(maxBatch * 512 * 2)
         self.sharedUp = try allocS(maxBatch * 512 * 2)

@@ -41,6 +41,7 @@ private struct CLIArgs {
     var systemPrompt: String = ""
     var effort: ReasoningEffort = .high
     var maxTokens: Int = 256
+    var repeatCount = 1
     var temperature: Float = 0.0
     var topP: Float = 0.95
     var topK: Int = 20
@@ -91,6 +92,8 @@ private func parseArgs(_ args: [String]) -> CLIArgs {
             if let v = nextVal(), let e = ReasoningEffort(rawValue: v.lowercased()) { cfg.effort = e }
         case "--max-tokens", "-n":
             if let v = nextVal(), let n = Int(v) { cfg.maxTokens = n }
+        case "--repeat":
+            if let v = nextVal(), let n = Int(v), n > 0 { cfg.repeatCount = n }
         case "--temp", "--temperature":
             if let v = nextVal(), let f = Float(v) { cfg.temperature = f }
         case "--top-p":
@@ -128,15 +131,20 @@ private func parseArgs(_ args: [String]) -> CLIArgs {
 // MARK: - Self-Test (CUDA Kernels, Tokenizer, SSD N-Gram)
 
 @inline(__always)
-private func f32ToBf16(_ x: Float) -> UInt16 {
+func f32ToBf16(_ x: Float) -> UInt16 {
     let bits = x.bitPattern
     let roundingBias: UInt32 = 0x7FFF + ((bits >> 16) & 1)
     return UInt16((bits &+ roundingBias) >> 16)
 }
 
 @inline(__always)
-private func bf16ToF32(_ b: UInt16) -> Float {
+func bf16ToF32(_ b: UInt16) -> Float {
     Float(bitPattern: UInt32(b) << 16)
+}
+
+struct CheckFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
 }
 
 private func runSelfTest(_ cfg: CLIArgs) throws {
@@ -150,11 +158,11 @@ private func runSelfTest(_ cfg: CLIArgs) throws {
     let cublas = try CublasHandle(stream: stream)
     let kernels = try BlackwellKernels(device: dev)
     let tel = dev.pollTelemetry()
-    print(String(format: "[GPU] %@ (SM %@, %d SMs, L2 %.1f MiB, %@ Memory, Bus %d-bit @ %.0f MHz, CUDA Driver %@)",
+    print(String(format: "[GPU] %@ (SM %@, %d SMs, L2 %.1f MiB, %@ Memory, %@, CUDA Driver %@)",
                  dev.info.name, dev.info.computeCapString, dev.info.smCount,
                  Double(dev.info.l2CacheBytes) / (1024.0 * 1024.0),
                  dev.info.isUnifiedMemoryBlackwell ? "Unified" : "Discrete",
-                 dev.info.memBusWidthBits, Double(dev.info.memClockKhz) / 1000.0,
+                 dev.info.memoryDescription,
                  dev.info.cudaDriverString))
     if tel.ok {
         let pwrStr = tel.powerLimitW > 0 ? String(format: "%.1f/%.0fW", tel.powerW, tel.powerLimitW) : String(format: "%.1fW", tel.powerW)
@@ -371,68 +379,7 @@ private func runSelfTest(_ cfg: CLIArgs) throws {
         }
     }
 
-    // 1d. Verify v4 Grouped NVFP4 MoE (T=8, H=2048, I=512 with overlapping experts) vs Ungrouped Reference
-    do {
-        let H = 2048, I = 512, T = 8, topK = 8, numE = 32
-        var wGu = [UInt8](repeating: 0, count: numE * 2 * I * (H / 2))
-        var sGu = [UInt8](repeating: 0x38, count: numE * 2 * I * (H / 16))
-        var s2Gu = [Float](repeating: 0.25, count: numE * 2)
-        var wDn = [UInt8](repeating: 0, count: numE * H * (I / 2))
-        var sDn = [UInt8](repeating: 0x38, count: numE * H * (I / 16))
-        var s2Dn = [Float](repeating: 0.125, count: numE)
-        for i in stride(from: 0, to: wGu.count, by: 17) { wGu[i] = UInt8(((i * 7 + 3) & 0x0F) | (((i * 11 + 5) & 0x0F) << 4)) }
-        for i in stride(from: 0, to: sGu.count, by: 7) { sGu[i] = UInt8(0x32 + (i % 10)) }
-        for i in stride(from: 0, to: wDn.count, by: 13) { wDn[i] = UInt8(((i * 5 + 1) & 0x0F) | (((i * 9 + 2) & 0x0F) << 4)) }
-        for i in stride(from: 0, to: sDn.count, by: 5) { sDn[i] = UInt8(0x32 + (i % 10)) }
-        for i in 0..<s2Gu.count { s2Gu[i] = 0.2 + 0.01 * Float(i % 7) }
-        for i in 0..<s2Dn.count { s2Dn[i] = 0.1 + 0.01 * Float(i % 5) }
-
-        var hx = [UInt16](repeating: 0, count: T * H)
-        for i in 0..<hx.count { hx[i] = f32ToBf16(sinf(Float(i) * 0.013) * 0.4) }
-        var hShOut = [UInt16](repeating: 0, count: T * H)
-        for i in 0..<hShOut.count { hShOut[i] = f32ToBf16(cosf(Float(i) * 0.019) * 0.1) }
-        let hShGate: [Float] = [0.2, -0.4, 0.7, -0.1, 0.3, 0.5, -0.6, 0.0]
-
-        // Realistic overlapping experts across T=8 tokens (distinct per token, shared across tokens)
-        var hIds = [Int32](repeating: 0, count: T * topK)
-        var hWts = [Float](repeating: 0, count: T * topK)
-        for t in 0..<T {
-            for k in 0..<topK {
-                hIds[t * topK + k] = Int32((t * 3 + k * 2) % numE)
-                hWts[t * topK + k] = 0.05 + 0.02 * Float(k)
-            }
-        }
-        func up<U>(_ arr: [U]) throws -> CudaBuffer {
-            let b = try CudaBuffer(bytes: arr.count * MemoryLayout<U>.stride)
-            try arr.withUnsafeBytes { try b.copyFromHost($0.baseAddress!, bytes: $0.count) }
-            return b
-        }
-        let dX = try up(hx), dWGu = try up(wGu), dSGu = try up(sGu), dS2Gu = try up(s2Gu)
-        let dWDn = try up(wDn), dSDn = try up(sDn), dS2Dn = try up(s2Dn)
-        let dIds = try up(hIds), dWts = try up(hWts), dShOut = try up(hShOut), dShGate = try up(hShGate)
-        let dInterRef = try CudaBuffer(bytes: T * topK * I * 2), dOutRef = try CudaBuffer(bytes: T * H * 2)
-        let dInterGrp = try CudaBuffer(bytes: T * topK * I * 2), dOutGrp = try CudaBuffer(bytes: T * H * 2)
-        let dGE = try CudaBuffer(bytes: 64 * 4), dGC = try CudaBuffer(bytes: 64 * 4), dGP = try CudaBuffer(bytes: 64 * 8)
-        let dPartial = try CudaBuffer(bytes: T * topK * H * 4)
-
-        try kernels.nvfp4MoeGateUpSilu(x: dX.ptr, expertIds: dIds.ptr, gateUpFp4: dWGu.ptr, gateUpScales: dSGu.ptr, gateUpGscale: dS2Gu.ptr, outInter: dInterRef.ptr, hiddenDim: H, interDim: I, topK: topK, t: T, stream: stream)
-        try kernels.nvfp4MoeDownReduce(inter: dInterRef.ptr, expertIds: dIds.ptr, expertWeights: dWts.ptr, downFp4: dWDn.ptr, downScales: dSDn.ptr, downGscale: dS2Dn.ptr, sharedOut: dShOut.ptr, sharedGate: dShGate.ptr, out: dOutRef.ptr, hiddenDim: H, interDim: I, topK: topK, t: T, stream: stream)
-
-        try kernels.moeBuildExpertGroups(expertIds: dIds.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, totalPairs: T * topK, stream: stream)
-        try kernels.nvfp4MoeGateUpSiluGrouped(x: dX.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, gateUpFp4: dWGu.ptr, gateUpScales: dSGu.ptr, gateUpGscale: dS2Gu.ptr, outInter: dInterGrp.ptr, t: T, stream: stream)
-        try kernels.nvfp4MoeDownGrouped(inter: dInterGrp.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, expertWeights: dWts.ptr, downFp4: dWDn.ptr, downScales: dSDn.ptr, downGscale: dS2Dn.ptr, partialOut: dPartial.ptr, sharedOut: dShOut.ptr, sharedGate: dShGate.ptr, out: dOutGrp.ptr, hiddenDim: H, t: T, stream: stream)
-        try stream.synchronize()
-
-        var outRef = [UInt16](repeating: 0, count: T * H), outGrp = [UInt16](repeating: 0, count: T * H)
-        try outRef.withUnsafeMutableBytes { try dOutRef.copyToHost($0.baseAddress!, bytes: $0.count) }
-        try outGrp.withUnsafeMutableBytes { try dOutGrp.copyToHost($0.baseAddress!, bytes: $0.count) }
-        var maxErr: Float = 0
-        for i in 0..<(T * H) { maxErr = max(maxErr, abs(bf16ToF32(outRef[i]) - bf16ToF32(outGrp[i]))) }
-        print(String(format: "[TEST] nvfp4_moe_grouped vs ungrouped (T=8):       max_err = %.6f %@", maxErr, maxErr < 0.005 ? "PASS" : "FAIL"))
-        if maxErr >= 0.005 {
-            throw NSError(domain: "SelfTest", code: 5, userInfo: [NSLocalizedDescriptionKey: "Grouped NVFP4 MoE mismatch: \(maxErr)"])
-        }
-    }
+    try runDecodeTests(kernels: kernels, stream: stream, cublas: cublas)
 
     // 1e. Verify v4 4-Warp Split-R DeltaNet vs Original Split4 Reference
     do {
@@ -579,8 +526,8 @@ private func runPrompt(_ cfg: CLIArgs) throws {
     engine.tapMode = cfg.tapMode
     let loadSec = Double(DispatchTime.now().uptimeNanoseconds &- tLoad0) / 1e9
     let vb = engine.vramBreakdown
-    fputs(String(format: "[READY] Loaded in %.2fs | MoE Experts: %d/40 VRAM, %d/40 Pinned DDR5 | VRAM: %.2f GiB (NVFP4 %.2f + Dense %.2f + lm_head %.2f + DFlash2 %.2f + KV/States %.2f + Scratch %.2f) | SSD N-gram: 0.00 GiB VRAM\n",
-                 loadSec, vb.residentExpertLayers, vb.pinnedExpertLayers, vb.totalEngineGiB, vb.nvfp4ExpertsGiB, vb.bf16DenseGiB, vb.lmHeadGiB, vb.dflash2GiB, vb.kvAndStatesGiB, vb.scratchGiB), stderr)
+    fputs(String(format: "[READY] Loaded in %.2fs | MoE Experts: %d/40 VRAM, %d/40 Pinned DDR5 | VRAM: %.2f GiB (NVFP4 %.2f + Dense %.2f + lm_head %.2f + DFlash2 %.2f + KV/States %.2f + Scratch %.2f + Packed %.2f) | SSD N-gram: 0.00 GiB VRAM\n",
+                 loadSec, vb.residentExpertLayers, vb.pinnedExpertLayers, vb.totalEngineGiB, vb.nvfp4ExpertsGiB, vb.bf16DenseGiB, vb.lmHeadGiB, vb.dflash2GiB, vb.kvAndStatesGiB, vb.scratchGiB, vb.decodeCacheGiB), stderr)
 
     var genCfg = GenerationConfig()
     genCfg.maxNewTokens = cfg.maxTokens
@@ -639,6 +586,24 @@ private func runPrompt(_ cfg: CLIArgs) throws {
 
 // MARK: - Benchmark Suite (AR vs DFlash2 + Tap Comparison + Greedy Parity)
 
+private func reportRoofline(_ engine: Qwen4Engine, work: DecodeWork, ms: Double) {
+    guard ms > 0, work.outputTokens > 0,
+          let r = engine.decodeRoofline(for: work),
+          let original = engine.decodeRoofline(for: work, originalBF16: true) else { return }
+    let actual = Double(work.outputTokens) * 1000 / ms
+    if work.speculative { print("  Four-token verifications \(work.shortVerifications)/\(work.steps)") }
+    if work.indexedTargetSteps + work.indexedDraftSteps > 0 {
+        print(String(format: "  Exact vocabulary rows/pass (sum across positions) target %.1f | draft %.1f",
+                     Double(work.targetRows) / Double(max(work.indexedTargetSteps, 1)),
+                     Double(work.draftRows) / Double(max(work.indexedDraftSteps, 1))))
+    }
+    print(String(format: "  %d steps | %.2f experts/layer | %.2f output/step | %.3f GB/step (target %.3f + experts %.3f + state %.3f + draft %.3f)",
+                 work.steps, r.expertsPerLayer, r.outputPerStep, r.bytesPerStep / 1e9,
+                 r.targetBytes / 1e9, r.expertBytes / 1e9, r.recurrentBytes / 1e9, r.draftBytes / 1e9))
+    print(String(format: "  [Roofline @ %.1f GB/s] Original %.1f | Current %.1f | Measured %.1f tok/s (%.1f%%, excludes first token per request)",
+                 r.peakGBs, original.tokensPerSecond, r.tokensPerSecond, actual, 100 * actual / r.tokensPerSecond))
+}
+
 private func runBench(_ cfg: CLIArgs) throws {
     print("============================================================")
     print("  Qwen4-35B-A3B-NVFP4 + DFlash2 Blackwell Benchmark Suite")
@@ -646,7 +611,7 @@ private func runBench(_ cfg: CLIArgs) throws {
     let tLoad0 = DispatchTime.now().uptimeNanoseconds
     let engine = try Qwen4Engine(
         modelDir: cfg.modelDir,
-        dflashDir: cfg.dflashDir,
+        dflashDir: cfg.useDFlash ? cfg.dflashDir : nil,
         maxSeqLen: cfg.maxSeqLen,
         ngramCacheMiB: cfg.ngramCacheMiB,
         directSSD: cfg.directSSD,
@@ -654,9 +619,34 @@ private func runBench(_ cfg: CLIArgs) throws {
     )
     let loadSec = Double(DispatchTime.now().uptimeNanoseconds &- tLoad0) / 1e9
     let vb = engine.vramBreakdown
-    print(String(format: "Model Load: %.2f s | MoE: %d/40 VRAM, %d/40 Pinned DDR5 | VRAM Allocated: %.2f GiB (NVFP4 %.2f + Dense %.2f + lm_head %.2f + DFlash2 %.2f + KV/Snaps %.2f + Scratch %.2f)",
-                 loadSec, vb.residentExpertLayers, vb.pinnedExpertLayers, vb.totalEngineGiB, vb.nvfp4ExpertsGiB, vb.bf16DenseGiB, vb.lmHeadGiB, vb.dflash2GiB, vb.kvAndStatesGiB, vb.scratchGiB))
+    print(String(format: "Model Load: %.2f s | MoE: %d/40 VRAM, %d/40 Pinned DDR5 | VRAM Allocated: %.2f GiB (NVFP4 %.2f + Dense %.2f + lm_head %.2f + DFlash2 %.2f + KV/Snaps %.2f + Scratch %.2f + Packed %.2f)",
+                 loadSec, vb.residentExpertLayers, vb.pinnedExpertLayers, vb.totalEngineGiB, vb.nvfp4ExpertsGiB, vb.bf16DenseGiB, vb.lmHeadGiB, vb.dflash2GiB, vb.kvAndStatesGiB, vb.scratchGiB, vb.decodeCacheGiB))
 
+    print(String(format: "[Decode Cache] %.2f GiB extra | Dense + full head %.3f GB -> %.3f GB before screening",
+                 vb.decodeCacheGiB, Double(engine.weights.vramBytesDense + engine.weights.vramBytesLmHead) / 1e9,
+                 Double(engine.decodeWeightBytes) / 1e9))
+    var reference: [Int32]?
+    for round in 1...cfg.repeatCount {
+        if cfg.repeatCount > 1 { print("\n[Run \(round) of \(cfg.repeatCount)]") }
+        try runBenchRound(engine, cfg, reference: &reference, includePrefixCheck: round == 1)
+    }
+}
+
+// FNV-1a over little-endian token IDs lets separate processes compare their
+// results. Within one benchmark always check the entire sequence directly.
+private func tokenDigest(_ tokens: [Int32]) -> String {
+    var h: UInt64 = 14695981039346656037
+    for token in tokens {
+        var bits = UInt32(bitPattern: token)
+        for _ in 0..<4 {
+            h = (h ^ UInt64(bits & 255)) &* 1099511628211
+            bits >>= 8
+        }
+    }
+    return String(h, radix: 16)
+}
+
+private func runBenchRound(_ engine: Qwen4Engine, _ cfg: CLIArgs, reference: inout [Int32]?, includePrefixCheck: Bool) throws {
     let benchPrompt = cfg.prompt
     let messages = [ChatMessage(role: "user", content: benchPrompt)]
     engine.enablePrefixCache = false
@@ -674,9 +664,18 @@ private func runBench(_ cfg: CLIArgs) throws {
     }
     print(String(format: "[AR Baseline]    %3d toks | TTFT %6.1f ms | Prefill %7.1f tok/s | Decode %6.1f tok/s",
                  arMetrics.generatedTokens, arMetrics.ttftMs, arMetrics.prefillTokPerSec, arMetrics.decodeTokPerSec))
+    print("  Token digest \(tokenDigest(arTokens))")
+    reportRoofline(engine, work: arMetrics.decodeWork, ms: arMetrics.decodeMs)
+    if let reference, reference != arTokens {
+        throw CheckFailure("Repeated greedy generation changed token IDs")
+    }
+    reference = arTokens
 
     // 2. DFlash2 Greedy (test all tap modes when --compare-taps is passed)
-    let tapModes: [DFlashTapMode] = cfg.compareTaps ? DFlashTapMode.allCases : [cfg.tapMode]
+    if cfg.useDFlash && engine.dflash == nil {
+        throw CheckFailure("DFlash2 weights are unavailable. Use --no-dflash for an AR-only benchmark.")
+    }
+    let tapModes: [DFlashTapMode] = !cfg.useDFlash ? [] : (cfg.compareTaps ? DFlashTapMode.allCases : [cfg.tapMode])
     for mode in tapModes {
         engine.tapMode = mode
         var dfCfg = arCfg
@@ -686,7 +685,7 @@ private func runBench(_ cfg: CLIArgs) throws {
             dfTokens.append(ev.tokenId)
         }
         let exactMatch = (dfTokens == arTokens)
-        var firstDiff = -1
+        var firstDiff = min(arTokens.count, dfTokens.count)
         for k in 0..<min(dfTokens.count, arTokens.count) {
             if dfTokens[k] != arTokens[k] { firstDiff = k; break }
         }
@@ -695,7 +694,10 @@ private func runBench(_ cfg: CLIArgs) throws {
                      mode.rawValue, dfMetrics.generatedTokens, dfMetrics.decodeTokPerSec, speedup,
                      dfMetrics.acceptanceLength, dfMetrics.avgDraftMs, dfMetrics.avgVerifyMs,
                      exactMatch ? "EXACT 100%" : "DIFF@\(firstDiff) (ar:\(arTokens.count) vs df:\(dfTokens.count))"))
+        reportRoofline(engine, work: dfMetrics.decodeWork, ms: dfMetrics.decodeMs)
+        if !exactMatch { throw CheckFailure("DFlash2 differs from greedy decoding at token \(firstDiff)") }
     }
+    guard includePrefixCheck else { return }
 
     // 3. Zero-VRAM Pinned-DDR5 Prefix Cache TTFT & Bit-Exact Parity Check (shared ~220-tok system prompt)
     engine.enablePrefixCache = true
@@ -711,11 +713,11 @@ private func runBench(_ cfg: CLIArgs) throws {
     pcCfg.maxNewTokens = 16
     pcCfg.temperature = 0.0
     pcCfg.reasoningEffort = .off
-    pcCfg.useDFlash2 = true
+    pcCfg.useDFlash2 = cfg.useDFlash
 
     let pcMsgs1 = [ChatMessage(role: "system", content: longSys), ChatMessage(role: "user", content: "What is 14 * 15? Number only.")]
     let pcMsgs2 = [ChatMessage(role: "system", content: longSys), ChatMessage(role: "user", content: "What is 16 * 17? Number only.")]
-    let (_, _, pcColdM) = try engine.generateChat(messages: pcMsgs1, config: pcCfg) { _ in }
+    _ = try engine.generateChat(messages: pcMsgs1, config: pcCfg) { _ in }
     var pcWarmToks: [Int32] = []
     let (_, _, pcWarmM) = try engine.generateChat(messages: pcMsgs2, config: pcCfg) { pcWarmToks.append($0.tokenId) }
     engine.enablePrefixCache = false
@@ -725,7 +727,7 @@ private func runBench(_ cfg: CLIArgs) throws {
     let pcSpeedup = pcWarmM.ttftMs > 0 ? pcRefM.ttftMs / pcWarmM.ttftMs : 0
     print(String(format: "[Prefix Cache]   Cold TTFT %.1f ms -> Warm TTFT %.1f ms (%.2fx faster, %d/%d cached toks, restore %.2f ms) | Parity: %@",
                  pcRefM.ttftMs, pcWarmM.ttftMs, pcSpeedup, pcWarmM.cachedPromptTokens, pcWarmM.promptTokens, pcWarmM.prefixRestoreMs, pcParity))
-    let _ = pcColdM
+    guard pcWarmToks == pcRefToks else { throw CheckFailure("Restoring a prefix changed the result") }
 
     let ng = engine.ngram.snapshotStats()
     print(String(format: "[SSD N-Gram]     Lookups %llu | Hit %.1f%% | SSD Reads %llu | Avg %.1f µs",
@@ -766,26 +768,43 @@ private func runBenchBatch(_ cfg: CLIArgs) throws {
     genCfg.reasoningEffort = cfg.effort
     genCfg.useDFlash2 = cfg.useDFlash
 
-    for bSize in [1, 4, 8] {
-        var reqs: [BatchGenerationRequest] = []
-        for i in 0..<bSize {
-            reqs.append(BatchGenerationRequest(
-                id: "b\(bSize)_\(i)",
-                messages: [ChatMessage(role: "user", content: prompts[i % prompts.count])],
-                config: genCfg
-            ))
-        }
-        let (results, bm) = try engine.generateBatch(requests: reqs)
-        print(String(format: "[Batch B=%d] %4d total toks | Prefill %6.1f ms | Decode %6.1f ms | Aggregate Decode: %6.1f tok/s (%.1f tok/s/req)",
-                     bSize, bm.totalGeneratedTokens, bm.prefillWallMs, bm.decodeWallMs,
-                     bm.aggregateDecodeTokPerSec, bm.aggregateDecodeTokPerSec / Double(bSize)))
-        if bSize == 8 {
-            print("--- Sample B=8 Answers (first 90 chars each) ---")
-            for (i, r) in results.enumerated() {
-                let preview = r.answer.replacingOccurrences(of: "\n", with: " ").prefix(90)
-                print("  [\(i)] (\(r.metrics.generatedTokens) toks): \(preview)")
+    var references = [Int: [[Int32]]]()
+    func measureBatches(showSamples: Bool) throws {
+        for bSize in [1, 4, 8] {
+            var reqs: [BatchGenerationRequest] = []
+            for i in 0..<bSize {
+                reqs.append(BatchGenerationRequest(
+                    id: "b\(bSize)_\(i)",
+                    messages: [ChatMessage(role: "user", content: prompts[i % prompts.count])],
+                    config: genCfg
+                ))
+            }
+            var generated = Array(repeating: [Int32](), count: bSize)
+            let (results, bm) = try engine.generateBatch(requests: reqs) { slot, event in
+                generated[slot].append(event.tokenId)
+            }
+            if let previous = references[bSize], generated != previous {
+                throw CheckFailure("Repeated batch of \(bSize) changed token IDs")
+            }
+            references[bSize] = generated
+            print(String(format: "[Batch B=%d] %4d total toks | Prefill %6.1f ms | Decode %6.1f ms | Aggregate Decode: %6.1f tok/s (%.1f tok/s/req)",
+                         bSize, bm.totalGeneratedTokens, bm.prefillWallMs, bm.decodeWallMs,
+                         bm.aggregateDecodeTokPerSec, bm.aggregateDecodeTokPerSec / Double(bSize)))
+            reportRoofline(engine, work: bm.decodeWork, ms: bm.decodeWallMs)
+            print("  Token digests \(generated.map(tokenDigest).joined(separator: ", "))")
+            if bSize == 8 && showSamples {
+                print("--- Sample B=8 Answers (first 90 chars each) ---")
+                for (i, r) in results.enumerated() {
+                    let preview = r.answer.replacingOccurrences(of: "\n", with: " ").prefix(90)
+                    print("  [\(i)] (\(r.metrics.generatedTokens) toks): \(preview)")
+                }
             }
         }
+    }
+    for round in 1...cfg.repeatCount {
+        if cfg.repeatCount > 1 { print("\n[Run \(round) of \(cfg.repeatCount)]") }
+        engine.clearPrefixCache()
+        try measureBatches(showSamples: round == 1)
     }
 }
 
@@ -800,11 +819,11 @@ private func runMicrobench() throws {
     print("============================================================")
     print("  Blackwell Hardware Micro-Benchmark")
     print("============================================================")
-    print(String(format: "[GPU] %@ | SM %@ (%d SMs) | L2 %.1f MiB | %@ | Bus %d-bit @ %.0f MHz (Peak ~%.1f GB/s)",
+    print(String(format: "[GPU] %@ | SM %@ (%d SMs) | L2 %.1f MiB | %@ | %@ (Peak ~%.1f GB/s)",
                  info.name, info.computeCapString, info.smCount,
                  Double(info.l2CacheBytes) / (1024.0 * 1024.0),
                  info.isUnifiedMemoryBlackwell ? "Unified Memory" : "Discrete VRAM",
-                 info.memBusWidthBits, Double(info.memClockKhz) / 1000.0,
+                 info.memoryDescription,
                  info.theoreticalBandwidthGBs))
 
     let evA = try CudaEvent()
@@ -941,7 +960,7 @@ private func runMicrobench() throws {
     // Case D: Grouped NVFP4 MoE on the exact same 32 unique experts across 64 slots!
     let dGE = try CudaBuffer(bytes: 64 * 4)
     let dGC = try CudaBuffer(bytes: 64 * 4)
-    let dGP = try CudaBuffer(bytes: 64 * 8)
+    let dGP = try CudaBuffer(bytes: 64 * 8 * 2)
     let dPart = try CudaBuffer(bytes: 8 * 8 * 2048 * 4)
     let grpGu = try benchMs(15) {
         try kernels.moeBuildExpertGroups(expertIds: dIds.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, totalPairs: 64, stream: stream)
@@ -1005,6 +1024,7 @@ private func printHelp() {
       --system <text>         Optional system prompt
       --effort off|low|high|xhigh
       --max-tokens <N>        Maximum generated tokens (default 256)
+      --repeat <N>            Repeat bench or bench-batch on one load and check token IDs
       --temp <F>              Temperature (0.0 = greedy)
       --tap next_attn_mixed|final_hc_mixed|stream_mean|mlp_mixed|curr_attn_mixed (default: next_attn_mixed)
       --compare-taps          In bench mode, benchmark all DFlash2 tap modes against AR baseline

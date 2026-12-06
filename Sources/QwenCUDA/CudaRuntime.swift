@@ -36,7 +36,18 @@ public struct GpuInfo: Sendable {
     public var isUnifiedMemoryBlackwell: Bool {
         isIntegrated || (computeMajor == 12 && computeMinor == 1)
     }
+    public var isRTXSparkN1X: Bool {
+        computeMajor == 12 && computeMinor == 1 && name.contains("RTX Spark N1X")
+    }
+    public var memoryDescription: String {
+        if isRTXSparkN1X { return "256-bit LPDDR5X-9400 (N1X specification)" }
+        guard memBusWidthBits > 0, memClockKhz > 0 else { return "memory bus not reported" }
+        return "\(memBusWidthBits)-bit @ \(memClockKhz / 1000) MHz"
+    }
     public var theoreticalBandwidthGBs: Double {
+        // WDDM reports zero bus width and a controller clock on the N1X.
+        // Use its rated transfer rate, not the clock of a different Spark SKU.
+        if isRTXSparkN1X { return 9400.0 * (256.0 / 8.0) / 1000.0 }
         guard memClockKhz > 0 && memBusWidthBits > 0 else { return 0 }
         return Double(memClockKhz) * 1000.0 * 2.0 * (Double(memBusWidthBits) / 8.0) / 1e9
     }
@@ -171,6 +182,13 @@ public final class CudaEvent: @unchecked Sendable {
         let rc = qwen_cuda_event_record(raw, stream.raw)
         if rc != 0 {
             throw CudaError.apiError(call: "cuEventRecord", code: rc)
+        }
+    }
+
+    public func synchronize() throws {
+        let rc = qwen_cuda_event_sync(raw)
+        if rc != 0 {
+            throw CudaError.apiError(call: "cuEventSynchronize", code: rc)
         }
     }
 

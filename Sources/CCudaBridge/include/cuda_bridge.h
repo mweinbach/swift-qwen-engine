@@ -70,6 +70,7 @@ int32_t qwen_cuda_stream_sync(QwenStream stream);
 int32_t qwen_cuda_event_create(QwenEvent* out_event);
 int32_t qwen_cuda_event_destroy(QwenEvent event);
 int32_t qwen_cuda_event_record(QwenEvent event, QwenStream stream);
+int32_t qwen_cuda_event_sync(QwenEvent event);
 int32_t qwen_cuda_event_elapsed_ms(QwenEvent start, QwenEvent end, float* out_ms);
 
 // CUDA Graphs

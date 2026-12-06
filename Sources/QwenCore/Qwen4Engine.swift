@@ -57,6 +57,7 @@ public enum DFlashTapMode: String, CaseIterable, Sendable, CustomStringConvertib
 }
 
 public struct GenerationMetrics: Sendable {
+    public internal(set) var decodeWork = DecodeWork()
     public var promptTokens: Int = 0
     public var generatedTokens: Int = 0
     public var prefillMs: Double = 0
@@ -76,7 +77,8 @@ public struct GenerationMetrics: Sendable {
         prefillMs > 0 ? Double(promptTokens) * 1000.0 / prefillMs : 0
     }
     public var decodeTokPerSec: Double {
-        decodeMs > 0 ? Double(generatedTokens) * 1000.0 / decodeMs : 0
+        // Prefill already produced the first token.
+        decodeMs > 0 ? Double(max(0, generatedTokens - 1)) * 1000.0 / decodeMs : 0
     }
     public var acceptanceLength: Double {
         dflashSteps > 0 ? Double(dflashAcceptedTokens) / Double(dflashSteps) : 0
@@ -119,6 +121,7 @@ public struct BatchGenerationResult: Sendable {
 }
 
 public struct BatchGenerationMetrics: Sendable {
+    public internal(set) var decodeWork = DecodeWork()
     public let batchSize: Int
     public let totalPromptTokens: Int
     public let totalGeneratedTokens: Int
@@ -127,7 +130,7 @@ public struct BatchGenerationMetrics: Sendable {
     public let decodeWallMs: Double
 
     public var aggregateDecodeTokPerSec: Double {
-        decodeWallMs > 0 ? Double(totalGeneratedTokens) * 1000.0 / decodeWallMs : 0
+        decodeWallMs > 0 ? Double(decodeWork.outputTokens) * 1000.0 / decodeWallMs : 0
     }
     public var aggregateTotalTokPerSec: Double {
         totalWallMs > 0 ? Double(totalGeneratedTokens) * 1000.0 / totalWallMs : 0
@@ -149,6 +152,11 @@ public final class Qwen4Engine: @unchecked Sendable {
     public let state: Qwen4State
     public let vramBreakdown: VramBreakdown
 
+    public var decodeWeightBytes: Int {
+        let original = Int(weights.vramBytesDense + weights.vramBytesLmHead)
+        return weights.decodeMatrices.reduce(original) { $0 - $1.byteCount + kernels.decodeBytesRead($1) }
+    }
+
     public var tapMode: DFlashTapMode = .nextAttnMixed
 
     private struct ForwardGraphKey: Hashable {
@@ -158,8 +166,11 @@ public final class Qwen4Engine: @unchecked Sendable {
         let logitsRows: Int
         let tapMode: DFlashTapMode
         let fuseArgmax: Bool
+        let sparseBudget: Int
     }
     private var forwardGraphs: [ForwardGraphKey: CudaGraphExec] = [:]
+    private var firstLayerGraphs: [ForwardGraphKey: CudaGraphExec] = [:]
+    internal var batchFirstLayerGraphs: [Int: CudaGraphExec] = [:]
     internal struct BatchGraphKey: Hashable {
         let b: Int
         let allGreedy: Bool
@@ -271,6 +282,36 @@ public final class Qwen4Engine: @unchecked Sendable {
         self.state = try Qwen4State(maxSeqLen: maxSeqLen, maxBatch: 256, stream: stream)
         try self.state.bindDeltaNetReplayWeights(weights: self.weights)
 
+        // Keep the original weights for prefill and for tiles that cannot be
+        // compressed exactly. Never evict an expert layer to make room.
+        if device.info.isRTXSparkN1X && weights.pinnedExpertLayers == 0
+            && ProcessInfo.processInfo.environment["QWEN_PACK_BF16"] != "0" {
+            let matrices = weights.decodeMatrices + (dfModel?.decodeMatrices ?? [])
+            let cacheBytes = matrices.reduce(0) { $0 + $1.byteCount / 512 * 385 }
+            let headroom = max(reserveVramGiB, 4.0) * 1_073_741_824
+            if Double(device.memoryInfo().free) > Double(cacheBytes) + headroom {
+                onProgress?(0.99, "Packing BF16 weights for lossless Spark decode...")
+                do {
+                    try kernels.prepareDecodeWeights(matrices, stream: stream)
+                } catch CudaError.apiError(_, 2, _) {
+                    // CUDA_ERROR_OUT_OF_MEMORY. The optional cache is installed
+                    // only after every allocation and the pack pass succeed.
+                    onProgress?(0.99, "Using original BF16 weights due to memory pressure.")
+                }
+            }
+        }
+
+        if kernels.decodeCacheBytes > 0 && ProcessInfo.processInfo.environment["QWEN_HEAD_INDEX"] != "0" {
+            let bytes = BlackwellKernels.headIndexSize(vocab: weights.config.vocabSize)
+            if Double(device.memoryInfo().free) > Double(bytes) + max(reserveVramGiB, 4.0) * 1_073_741_824 {
+                do {
+                    try kernels.prepareHeadIndex(weights.lmHead, vocab: weights.config.vocabSize, stream: stream)
+                } catch CudaError.apiError(_, 2, _) {
+                    onProgress?(0.99, "Using the full vocabulary projection due to memory pressure.")
+                }
+            }
+        }
+
         let gib = 1024.0 * 1024.0 * 1024.0
         var vb = VramBreakdown()
         vb.nvfp4ExpertsGiB = Double(weights.vramBytesExperts) / gib
@@ -279,6 +320,7 @@ public final class Qwen4Engine: @unchecked Sendable {
         vb.dflash2GiB = Double(dfModel?.totalWeightBytes ?? 0) / gib
         vb.kvAndStatesGiB = Double(state.kvAndStateBytes) / gib
         vb.scratchGiB = Double(state.scratchBytes) / gib
+        vb.decodeCacheGiB = Double(kernels.decodeCacheBytes) / gib
         vb.residentExpertLayers = weights.residentExpertLayers
         vb.pinnedExpertLayers = weights.pinnedExpertLayers
         self.vramBreakdown = vb
@@ -327,8 +369,7 @@ public final class Qwen4Engine: @unchecked Sendable {
         startPosImm: Int,
         verifyMode: Bool,
         captureAux: Bool,
-        sparseGroupBudget: Int,
-        allowSparse: Bool
+        sparseGroupBudget: Int
     ) throws {
         let cfg = weights.config
         let hcDim = cfg.hcCount * cfg.hiddenSize
@@ -430,12 +471,13 @@ public final class Qwen4Engine: @unchecked Sendable {
             )
 
             let maxCompleteGroups = (startPosImm + t) / 4
-            let useSparse = allowSparse && (maxCompleteGroups > sparseGroupBudget)
+            let useSparse = maxCompleteGroups > sparseGroupBudget
             if useSparse {
                 try kernels.qsaIndexerScoreAndSelect(
                     qIdx: state.qsaIdxQ.ptr, kCompCache: state.idxCompKCaches[ai].ptr,
                     scoresBuf: state.qsaIdxScores.ptr, topkGroupsOut: state.qsaTopkGroups.ptr,
-                    startPos: startPosImm, t: t, maxGroups: maxCompleteGroups,
+                    posPtr: posPtr, startPos: startPosImm, t: t,
+                    maxGroups: posPtr == 0 ? maxCompleteGroups : state.maxGroups,
                     groupBudget: sparseGroupBudget, stream: stream
                 )
             }
@@ -529,13 +571,14 @@ public final class Qwen4Engine: @unchecked Sendable {
             dnFp4Ptr = stage.downFp4.ptr; dnScPtr = stage.downScales.ptr; dnGsPtr = dnGs.ptr
         }
 
-        if t >= 2 && t <= 8 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
+        if t >= 2 && t <= 256 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
             try kernels.moeBuildExpertGroups(
                 expertIds: state.expertIds.ptr,
                 groupExpert: state.moeGroupExpert.ptr,
                 groupCount: state.moeGroupCount.ptr,
                 groupPairs: state.moeGroupPairs.ptr,
                 totalPairs: t * 8,
+                routedExperts: verifyMode ? state.routedExperts.ptr : 0,
                 stream: stream
             )
             try kernels.nvfp4MoeGateUpSiluGrouped(
@@ -607,7 +650,7 @@ public final class Qwen4Engine: @unchecked Sendable {
 
     /// Runs Qwen4's 40-layer forward pass for `tokens` (`1 <= T <= state.maxBatch`).
     /// Automatically uses CUDA Graph replay for Layers 1..39 + Final HC + lm_head (+ optional GPU argmax)
-    /// when `T == 1 || T == 8`, all 40 MoE layers are in VRAM, and sequence length is within the dense QSA window!
+    /// for single-token decode and four- or eight-token verification.
     public func forwardBatch(
         tokens: [Int32],
         startPos: Int,
@@ -625,41 +668,51 @@ public final class Qwen4Engine: @unchecked Sendable {
         ngram.startPrefetch(inputIds: tokens, updateContext: !verifyMode)
 
         // 1. Gather embeddings from pinned DDR5 RAM -> H2D -> broadcast across 4 HC streams
+        try state.waitForPrefillUpload()
         try weights.gatherEmbeddingsToDevice(
             tokenIds: tokens,
             hostScratch: state.hostEmbedStage,
             deviceDst: state.tokEmbed,
             stream: stream
         )
-        try kernels.broadcastHc(
-            src: state.tokEmbed.ptr, dst: state.hyperStates.ptr,
-            hiddenDim: cfg.hiddenSize, hcCount: cfg.hcCount, t: t, stream: stream
+        let canUseGraph = weights.pinnedExpertLayers == 0 && (t == 1 || t == 8 || (verifyMode && t == 4))
+        let key = ForwardGraphKey(
+            t: t, verifyMode: verifyMode, captureAux: captureAux,
+            logitsRows: logitsRows, tapMode: tapMode, fuseArgmax: fuseArgmax,
+            sparseBudget: (startPos + t) / 4 > sparseGroupBudget ? sparseGroupBudget : 0
         )
-
-        let canUseGraph = (weights.pinnedExpertLayers == 0)
-            && (t == 1 || t == 8)
-            && ((startPos + t) / 4 <= sparseGroupBudget)
-
         if canUseGraph {
             state.stepPosHost.typed(UInt32.self)[0] = UInt32(startPos)
             try state.stepPosDev.copyFromHostAsync(state.stepPosHost.rawPtr, bytes: 4, on: stream)
         }
 
-        // 2. Run Layer 0 eagerly (overlaps 100% with NVMe SSD n-gram prefetch!)
-        try enqueueLayer(
-            0, t: t,
-            posPtr: canUseGraph ? state.stepPosDev.ptr : 0,
-            startPosImm: startPos,
-            verifyMode: verifyMode,
-            captureAux: captureAux,
-            sparseGroupBudget: sparseGroupBudget,
-            allowSparse: !canUseGraph
-        )
+        // Layer 0 can run while the SSD request is in flight. Keep it in
+        // a separate graph so the CPU can submit it before joining the I/O.
+        func enqueueFirstLayer() throws {
+            try kernels.broadcastHc(
+                src: state.tokEmbed.ptr, dst: state.hyperStates.ptr,
+                hiddenDim: cfg.hiddenSize, hcCount: cfg.hcCount, t: t, stream: stream
+            )
+            try enqueueLayer(
+                0, t: t, posPtr: canUseGraph ? state.stepPosDev.ptr : 0,
+                startPosImm: startPos, verifyMode: verifyMode, captureAux: captureAux,
+                sparseGroupBudget: sparseGroupBudget
+            )
+        }
+        if canUseGraph, let graph = firstLayerGraphs[key] {
+            try graph.launch(on: stream)
+        } else {
+            try enqueueFirstLayer()
+            if canUseGraph {
+                firstLayerGraphs[key] = try? CudaGraphExec.capture(on: stream, enqueueFirstLayer)
+            }
+        }
 
         // 3. Join overlapped NVMe SSD n-gram prefetch & H2D upload before Layer 1!
         let pleHost = try ngram.waitPrefetch()
         memcpy(state.pleEmbedHost.rawPtr, pleHost.baseAddress!, t * cfg.hiddenSize * 2)
         try state.pleEmbedDev.copyFromHostAsync(state.pleEmbedHost.rawPtr, bytes: t * cfg.hiddenSize * 2, on: stream)
+        if logitsRows == 0 { try state.markPrefillUpload(on: stream) }
 
         func enqueueTail(usePosPtr: Bool) throws {
             let pPtr: QwenDevicePtr = usePosPtr ? state.stepPosDev.ptr : 0
@@ -670,35 +723,18 @@ public final class Qwen4Engine: @unchecked Sendable {
                     startPosImm: startPos,
                     verifyMode: verifyMode,
                     captureAux: captureAux,
-                    sparseGroupBudget: sparseGroupBudget,
-                    allowSparse: !usePosPtr
+                    sparseGroupBudget: sparseGroupBudget
                 )
             }
             try runHyperConnectionMix(hc: weights.finalHCMixer, t: t, computeInject: false, skipNorm: true)
             if logitsRows > 0 {
                 let startRow = t - logitsRows
                 let xOff = state.mixedIn.offset(startRow * cfg.hiddenSize * 2)
-                try kernels.linearBF16(
-                    cublas: cublas,
-                    w: weights.lmHead.ptr, x: xOff, y: state.logits.ptr,
-                    m: cfg.vocabSize, k: cfg.hiddenSize, t: logitsRows, yIsF32: true, stream: stream
-                )
-                if fuseArgmax {
-                    try kernels.argmaxRows(
-                        logits: state.logits.ptr,
-                        blkMax: state.argmaxBlkMax.ptr, blkIdx: state.argmaxBlkIdx.ptr,
-                        outTokens: state.argmaxOut.ptr,
-                        rows: logitsRows, vocabSize: cfg.vocabSize, stream: stream
-                    )
-                }
+                try projectTargetHead(x: xOff, rows: logitsRows, greedy: fuseArgmax)
             }
         }
 
         if canUseGraph {
-            let key = ForwardGraphKey(
-                t: t, verifyMode: verifyMode, captureAux: captureAux,
-                logitsRows: logitsRows, tapMode: tapMode, fuseArgmax: fuseArgmax
-            )
             if let graph = forwardGraphs[key] {
                 try graph.launch(on: stream)
             } else {
@@ -711,6 +747,29 @@ public final class Qwen4Engine: @unchecked Sendable {
             }
         } else {
             try enqueueTail(usePosPtr: false)
+        }
+    }
+
+    /// Score pruning applies only to top-1 requests. Sampling needs every logit.
+    internal func projectTargetHead(x: QwenDevicePtr, rows: Int, greedy: Bool) throws {
+        let cfg = weights.config
+        if greedy {
+            try kernels.rankHead(
+                cublas: cublas, w: weights.lmHead.ptr, x: x, logits: state.logits.ptr,
+                vocab: cfg.vocabSize, hidden: cfg.hiddenSize, t: rows,
+                k: 1, ids: state.argmaxOut.ptr, stream: stream
+            ) {
+                try kernels.argmaxRows(
+                    logits: state.logits.ptr, blkMax: state.argmaxBlkMax.ptr,
+                    blkIdx: state.argmaxBlkIdx.ptr, outTokens: state.argmaxOut.ptr,
+                    rows: rows, vocabSize: cfg.vocabSize, stream: stream
+                )
+            }
+        } else {
+            try kernels.linearBF16(
+                cublas: cublas, w: weights.lmHead.ptr, x: x, y: state.logits.ptr,
+                m: cfg.vocabSize, k: cfg.hiddenSize, t: rows, yIsF32: true, stream: stream
+            )
         }
     }
 
@@ -853,6 +912,8 @@ public final class Qwen4Engine: @unchecked Sendable {
         for tok in promptTokens { seenTokenCounts[tok, default: 0] += 1 }
 
         // Sample first token from prefill logits
+        if useDF { try state.routedExperts.zero(on: stream) }
+        try kernels.resetHeadCounts(on: stream)
         var currentToken = try sampleFromLogitsRow(rowIndex: 0, config: config, seenCounts: seenTokenCounts, rng: &rng)
         let tAfterPrefill = DispatchTime.now().uptimeNanoseconds
         metrics.prefillMs = Double(tAfterPrefill &- tStart) / 1_000_000.0
@@ -919,13 +980,19 @@ public final class Qwen4Engine: @unchecked Sendable {
             return (fullReasoning, fullAnswer, metrics)
         }
 
+        var shortVerifications = 0, ungroupedVerifications = 0
         // ---- 2. Decode Loop ----
         if useDF, let df = dflash {
             // === DFlash2 Parallel Block-Diffusion Speculative Decode (width 8 = 1 anchor + 7 proposals) ===
             let isGreedy = config.temperature <= 1e-5 && config.presencePenalty == 0.0 && config.repetitionPenalty == 1.0
 
+            let adaptive = device.info.isRTXSparkN1X && isGreedy
+            // The measured cost of checking eight positions exceeds the four-position
+            // pass by more than 10%. Avoid truncating a promising draft on a close call.
+            let threshold = Float(ProcessInfo.processInfo.environment["QWEN_DRAFT_GAIN"] ?? "") ?? 0.1
             while metrics.generatedTokens < config.maxNewTokens && !isCancelled() {
-                if state.seqLen + DFlash2Model.blockSize >= state.maxSeqLen { break }
+                let remaining = min(config.maxNewTokens - metrics.generatedTokens, state.maxSeqLen - state.seqLen - 1)
+                if remaining <= 0 { metrics.stopReason = "length"; break }
 
                 // A. Draft 7 parallel tokens from anchor `currentToken` at position `state.seqLen`
                 let draft = try df.draftBlock(
@@ -940,11 +1007,13 @@ public final class Qwen4Engine: @unchecked Sendable {
                 )
                 metrics.dflashDraftTotalMs += draft.draftMs
 
-                // B. Verify 8-token block `[currentToken, d_1..d_7]` in ONE batched target pass!
-                var verifyBlock = [Int32]()
-                verifyBlock.reserveCapacity(8)
-                verifyBlock.append(currentToken)
-                verifyBlock.append(contentsOf: draft.draftTokens)
+                // Verification of eight tokens costs more expert reads than
+                // four. Use the shorter prefix when the expected gain is small.
+                let preferred = adaptive && draft.expectedTailGain < threshold ? 4 : DFlash2Model.blockSize
+                let width = min(preferred, remaining)
+                if width == 4 { shortVerifications += 1 }
+                if width == 1 { ungroupedVerifications += 1 }
+                let verifyBlock = [currentToken] + draft.draftTokens.prefix(width - 1)
 
                 let savedNgramCtx = ngram.saveContext()
                 let tVer0 = DispatchTime.now().uptimeNanoseconds
@@ -954,7 +1023,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                     startPos: state.seqLen,
                     verifyMode: true,
                     captureAux: true,
-                    logitsRows: 8,
+                    logitsRows: width,
                     sparseGroupBudget: groupBudget,
                     fuseArgmax: isGreedy
                 )
@@ -963,13 +1032,12 @@ public final class Qwen4Engine: @unchecked Sendable {
                 var nextAnchor: Int32 = tokenizer.eosTokenId
 
                 if isGreedy {
-                    // GPU argmax already executed INSIDE the captured CUDA Graph (copy only 32 bytes D2H!)
-                    try state.argmaxOut.copyToHostAsync(state.hostArgmax.rawPtr, bytes: 8 * 4, on: stream)
+                    try state.argmaxOut.copyToHostAsync(state.hostArgmax.rawPtr, bytes: width * 4, on: stream)
                     try stream.synchronize()
 
                     let argPtr = state.hostArgmax.typed(UInt32.self)
                     var matchedAll = true
-                    for i in 0..<DFlash2Model.numProposals {
+                    for i in 0..<(width - 1) {
                         let targetPred = Int32(argPtr[i])
                         if targetPred == draft.draftTokens[i] {
                             acceptedProposals += 1
@@ -980,11 +1048,11 @@ public final class Qwen4Engine: @unchecked Sendable {
                         }
                     }
                     if matchedAll {
-                        nextAnchor = Int32(argPtr[7])
+                        nextAnchor = Int32(argPtr[width - 1])
                     }
                 } else {
                     // Lossless Speculative Rejection Sampling over full vocab distribution!
-                    try state.logits.copyToHostAsync(state.hostLogits.rawPtr, bytes: 8 * weights.config.vocabSize * 4, on: stream)
+                    try state.logits.copyToHostAsync(state.hostLogits.rawPtr, bytes: width * weights.config.vocabSize * 4, on: stream)
                     try stream.synchronize()
 
                     let vocab = weights.config.vocabSize
@@ -992,7 +1060,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                     var localSeen = seenTokenCounts
                     var matchedAll = true
 
-                    for i in 0..<DFlash2Model.numProposals {
+                    for i in 0..<(width - 1) {
                         let rowPtr = logitsBase.advanced(by: i * vocab)
                         let pTarget = computeTargetDistribution(rowPtr: rowPtr, vocab: vocab, config: config, seenCounts: localSeen)
                         let proposed = draft.draftTokens[i]
@@ -1018,7 +1086,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                         }
                     }
                     if matchedAll {
-                        let rowPtr = logitsBase.advanced(by: 7 * vocab)
+                        let rowPtr = logitsBase.advanced(by: (width - 1) * vocab)
                         let pTarget = computeTargetDistribution(rowPtr: rowPtr, vocab: vocab, config: config, seenCounts: localSeen)
                         nextAnchor = sampleFromProbs(pTarget, rng: &rng)
                     }
@@ -1084,8 +1152,17 @@ public final class Qwen4Engine: @unchecked Sendable {
         let (rf, af) = parser.flush()
         fullReasoning += rf
         fullAnswer += af
+        // Include the last asynchronous replay/commit in the decode timer.
+        if useDF { try stream.synchronize() }
         let tEnd = DispatchTime.now().uptimeNanoseconds
         metrics.decodeMs = Double(tEnd &- tAfterPrefill) / 1_000_000.0
+        let steps = useDF ? metrics.dflashSteps : max(0, state.seqLen - promptTokens.count)
+        let readsPerToken = weights.config.numLayers * weights.config.numExpertsPerTok
+        let reads = useDF ? try readRoutedExperts() + ungroupedVerifications * readsPerToken : steps * readsPerToken
+        metrics.decodeWork = DecodeWork(steps: steps, sequences: steps, expertReads: reads,
+                                        outputTokens: max(0, metrics.generatedTokens - 1), speculative: useDF)
+        metrics.decodeWork.shortVerifications = shortVerifications
+        try recordHeadCounts(into: &metrics.decodeWork)
 
         // Capture full end-of-turn state for instant multi-turn prefix reuse (`previous_response_id` / chat history)
         if enablePrefixCache && !isCancelled() && forwardedTokens.count == state.seqLen && forwardedTokens.count > promptTokens.count + 2 {
@@ -1110,9 +1187,9 @@ public final class Qwen4Engine: @unchecked Sendable {
         dflash?.resetCache()
 
         let tokens = (0..<t).map { Int32(1000 + $0 * 7) }
-        // Warmup 6 passes so RTX 5090 boosts to full 2820 MHz SM clock and captures CUDA Graphs
+        // Warm up the GPU and capture the matching CUDA graphs.
         for w in 0..<6 {
-            try forwardBatch(tokens: tokens, startPos: w * t, verifyMode: verifyMode, captureAux: verifyMode, logitsRows: t, sparseGroupBudget: 512)
+            try forwardBatch(tokens: tokens, startPos: w * t, verifyMode: verifyMode, captureAux: verifyMode, logitsRows: t, sparseGroupBudget: 512, fuseArgmax: true)
             try stream.synchronize()
         }
 
@@ -1125,7 +1202,7 @@ public final class Qwen4Engine: @unchecked Sendable {
         for it in 0..<iters {
             let t0 = DispatchTime.now().uptimeNanoseconds
             try evStart.record(on: stream)
-            try forwardBatch(tokens: tokens, startPos: 64 + it * t, verifyMode: verifyMode, captureAux: verifyMode, logitsRows: t, sparseGroupBudget: 512)
+            try forwardBatch(tokens: tokens, startPos: (6 + it) * t, verifyMode: verifyMode, captureAux: verifyMode, logitsRows: t, sparseGroupBudget: 512, fuseArgmax: true)
             try evEnd.record(on: stream)
             let tSub = DispatchTime.now().uptimeNanoseconds
             try stream.synchronize()
@@ -1215,12 +1292,13 @@ public final class Qwen4Engine: @unchecked Sendable {
             }
         }
         let lmHeadMs = try timeGPU {
-            try kernels.linearBF16(cublas: cublas, w: weights.lmHead.ptr, x: state.mixedIn.ptr, y: state.logits.ptr, m: cfg.vocabSize, k: cfg.hiddenSize, t: t, yIsF32: true, stream: stream)
+            try projectTargetHead(x: state.mixedIn.ptr, rows: t, greedy: true)
         }
         let commitMs = verifyMode ? (try timeGPU { try state.commitVerifySnapshotsFused(acceptedCount: min(t, 6), kernels: kernels, stream: stream) }) : 0.0
         let _ = hcDim
         return String(format: """
         [PROFILE T=%d verify=%@] Wall=%.2f ms | CPU_submit=%.2f ms | GPU=%.2f ms
+          Warm layer estimates (weights can be cached in L2)
           80x HC Mix+Inject:     %.2f ms (%.3f ms each)
           30x DeltaNet Linear:   %.2f ms (%.3f ms each)
           30x DeltaNet Conv+Rec: %.2f ms (%.3f ms each)
@@ -1229,7 +1307,7 @@ public final class Qwen4Engine: @unchecked Sendable {
           40x MoE NVFP4 Experts: %.2f ms (%.3f ms each)
            1x LM Head (%d rows): %.2f ms
            1x Commit Snapshots:  %.2f ms
-          Sum of GPU stages:     %.2f ms (Launch/gap overhead: %.2f ms)
+          Estimated sum:        %.2f ms (gap includes cache effects: %.2f ms)
         """,
             t, verifyMode ? "true" : "false", wallTotalMs * inv, cpuSubmitMs * inv, gpuTotalMs * inv,
             hcMs * 80, hcMs,

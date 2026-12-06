@@ -74,6 +74,16 @@ public final class BlackwellKernels: @unchecked Sendable {
     public let fnHcInjectAddRmsnorm: QwenFunction
     public let fnBf16GemmSkinny: QwenFunction
     public let fnBf16GemmSkinnyF32: QwenFunction
+    private let fnPackBF16: QwenFunction
+    private let fnPackedLinear: QwenFunction
+    private let fnBuildHeadIndex: QwenFunction
+    private let fnScreenHead: QwenFunction
+    private let fnHeadThreshold: QwenFunction
+    private let fnRefineHead: QwenFunction
+    private var headIndex: HeadIndex?
+    // Populated once before graph capture. Retain the originals as well, so a
+    // cached device address can never be recycled for a different matrix.
+    private var decodeWeights: [QwenDevicePtr: (source: CudaBuffer, packed: CudaBuffer, bytesRead: Int)] = [:]
 
     // v4 GB10 / RTX Spark N1X Bandwidth-Optimal Kernels
     public let isUnifiedMemoryBlackwell: Bool
@@ -199,6 +209,12 @@ public final class BlackwellKernels: @unchecked Sendable {
         self.fnHcInjectAddRmsnorm = try getFn("hc_inject_add_rmsnorm_bf16")
         self.fnBf16GemmSkinny = try getFn("bf16_gemm_skinny_bf16")
         self.fnBf16GemmSkinnyF32 = try getFn("bf16_gemm_skinny_f32")
+        self.fnPackBF16 = try getFn("pack_bf16_tiles")
+        self.fnPackedLinear = try getFn("packed_bf16_linear")
+        self.fnBuildHeadIndex = try getFn("build_head_index")
+        self.fnScreenHead = try getFn("screen_head")
+        self.fnHeadThreshold = try getFn("head_threshold")
+        self.fnRefineHead = try getFn("refine_head")
 
         self.fnMoeBuildExpertGroups = try getFn("moe_build_expert_groups")
         self.fnNvfp4MoeGateUpSiluGrouped = try getFn("nvfp4_moe_gate_up_silu_grouped")
@@ -297,6 +313,120 @@ public final class BlackwellKernels: @unchecked Sendable {
         }
     }
 
+    // CUDA copies each argument using the size in the kernel signature. On
+    // these little-endian hosts a slot holds a pointer or a low 32-bit scalar.
+    // Keep all storage alive and at stable addresses through cuLaunchKernel.
+    private func launch(_ fn: QwenFunction, blocks: Int, gridY: Int = 1, threads: UInt32, stream: CudaStream, args: [UInt64]) throws {
+        var slots = args
+        try slots.withUnsafeMutableBufferPointer { buf in
+            var params: [UnsafeMutableRawPointer?] = buf.indices.map { UnsafeMutableRawPointer(buf.baseAddress! + $0) }
+            try launch(fn, grid: (UInt32(blocks), UInt32(gridY), 1), block: (threads, 1, 1), stream: stream, params: &params)
+        }
+    }
+
+    /// Build a read-only cache of immutable whole matrices. One extra byte per
+    /// 256 values selects either a shared exponent base or the raw BF16 tile.
+    package func prepareDecodeWeights(_ matrices: [CudaBuffer], stream: CudaStream) throws {
+        guard !matrices.isEmpty else { return }
+        let counts = try CudaBuffer(bytes: matrices.count * 4)
+        try counts.zero(on: stream)
+        var buffers: [CudaBuffer] = []
+        for (index, w) in matrices.enumerated() {
+            precondition(w.byteCount % 512 == 0)
+            let tiles = w.byteCount / 512
+            let packed = try CudaBuffer(bytes: tiles * 385)
+            try launch(fnPackBF16, blocks: (tiles + 7) / 8, threads: 256, stream: stream,
+                       args: [w.ptr, packed.ptr, counts.offset(index * 4), UInt64(tiles)])
+            buffers.append(packed)
+        }
+        try stream.synchronize()
+        var fallback = [UInt32](repeating: 0, count: matrices.count)
+        try fallback.withUnsafeMutableBytes { try counts.copyToHost($0.baseAddress!, bytes: $0.count) }
+        for (index, w) in matrices.enumerated() {
+            // A raw tile reads 512 bytes in place of its 384-byte payload.
+            let read = buffers[index].byteCount + Int(fallback[index]) * 128
+            decodeWeights[w.ptr] = (w, buffers[index], read)
+        }
+    }
+
+    package var decodeCacheBytes: Int {
+        let head = headIndex.map { $0.rows.byteCount + $0.bounds.byteCount + $0.counts.byteCount } ?? 0
+        return decodeWeights.values.reduce(head) { $0 + $1.packed.byteCount }
+    }
+
+    package func decodeBytesRead(_ w: CudaBuffer) -> Int {
+        decodeWeights[w.ptr]?.bytesRead ?? w.byteCount
+    }
+
+    private func packedPointer(_ w: QwenDevicePtr, elements: Int) -> QwenDevicePtr {
+        guard let entry = decodeWeights[w], entry.source.byteCount == elements * 2 else { return 0 }
+        return entry.packed.ptr
+    }
+
+    // This index only supports ranking. Ordinary sampling and any caller
+    // consuming all logits still use the full original or losslessly packed head.
+    private struct HeadIndex {
+        let source: CudaBuffer
+        let rows: CudaBuffer
+        let bounds: CudaBuffer
+        // UInt64 pass and refinement counts, separately for target and drafter.
+        let counts: CudaBuffer
+    }
+
+    package static func headIndexSize(vocab: Int) -> Int { vocab * (1536 + 8) }
+
+    package func prepareHeadIndex(_ w: CudaBuffer, vocab: Int, stream: CudaStream) throws {
+        precondition(vocab % 128 == 0 && w.byteCount == vocab * 2048 * 2)
+        let rows = try CudaBuffer(bytes: Self.headIndexSize(vocab: vocab))
+        let bounds = try CudaBuffer(bytes: 8 * 8)
+        let counts = try CudaBuffer(bytes: 4 * 8)
+        try counts.zero(on: stream)
+        try launch(fnBuildHeadIndex, blocks: vocab / 4, threads: 128, stream: stream,
+                   args: [w.ptr, rows.ptr, UInt64(vocab)])
+        try stream.synchronize()
+        headIndex = HeadIndex(source: w, rows: rows, bounds: bounds, counts: counts)
+    }
+
+    package var indexedHeadBytes: Int { headIndex?.rows.byteCount ?? 0 }
+
+    package func resetHeadCounts(on stream: CudaStream) throws {
+        try headIndex?.counts.zero(on: stream)
+    }
+
+    package func readHeadCounts() throws -> (targetSteps: Int, targetRows: Int, draftSteps: Int, draftRows: Int) {
+        guard let counts = headIndex?.counts else { return (0, 0, 0, 0) }
+        var data = [UInt64](repeating: 0, count: 4)
+        try data.withUnsafeMutableBytes { try counts.copyToHost($0.baseAddress!, bytes: $0.count) }
+        return (Int(data[0]), Int(data[1]), Int(data[2]), Int(data[3]))
+    }
+
+    /// Compute an exact argmax or top 16. The selection kernel runs twice
+    /// when screening is enabled. The first pass establishes a score bound,
+    /// the second sees exact scores for all possible winners, including ties.
+    /// The logits buffer is scratch and cannot be used for sampling.
+    package func rankHead(
+        cublas: CublasHandle, w: QwenDevicePtr, x: QwenDevicePtr, logits: QwenDevicePtr,
+        vocab: Int, hidden: Int, t: Int, k: Int, ids: QwenDevicePtr, stream: CudaStream,
+        select: () throws -> Void
+    ) throws {
+        precondition(k == 1 || k == 16)
+        if let h = headIndex, w == h.source.ptr, hidden == 2048,
+           vocab * hidden * 2 == h.source.byteCount, (1...8).contains(t) {
+            let stats = h.counts.offset(k == 1 ? 0 : 16)
+            try launch(fnScreenHead, blocks: vocab / 4, threads: 128, stream: stream,
+                       args: [h.rows.ptr, x, logits, UInt64(vocab), UInt64(t)])
+            try select()
+            try launch(fnHeadThreshold, blocks: t, threads: 256, stream: stream,
+                       args: [w, x, ids, h.bounds.ptr, UInt64(vocab), UInt64(k), stats])
+            try launch(fnRefineHead, blocks: vocab / 128, gridY: t, threads: 128, stream: stream,
+                       args: [w, h.rows.ptr, x, logits, h.bounds.ptr, stats + 8, UInt64(vocab)])
+        } else {
+            try linearBF16(cublas: cublas, w: w, x: x, y: logits,
+                           m: vocab, k: hidden, t: t, yIsF32: true, stream: stream)
+        }
+        try select()
+    }
+
     // ---- Typed Kernel Launchers ----
 
     public func bf16Gemv(
@@ -351,6 +481,12 @@ public final class BlackwellKernels: @unchecked Sendable {
     ) throws {
         let allowSkinnyLargeM = isUnifiedMemoryBlackwell || m < 65_536
         if t >= 1 && t <= 8 && m >= 128 && allowSkinnyLargeM && (k & 511) == 0 {
+            if m % 4 == 0, let entry = decodeWeights[w], entry.source.byteCount == m * k * 2 {
+                try launch(fnPackedLinear, blocks: m / 4, threads: 128, stream: stream,
+                           args: [w, entry.packed.ptr, x, y, UInt64(m), UInt64(k), UInt64(t),
+                                  yIsF32 ? 1 : 0, UInt64(scale.bitPattern)])
+                return
+            }
             try bf16GemmSkinny(w: w, x: x, y: y, m: m, k: k, t: t, yIsF32: yIsF32, scale: scale, stream: stream)
         } else if t == 1 {
             if m >= 65_536 && (k & 255) == 0 {
@@ -769,28 +905,13 @@ public final class BlackwellKernels: @unchecked Sendable {
     public func qsaIndexerScoreAndSelect(
         qIdx: QwenDevicePtr, kCompCache: QwenDevicePtr,
         scoresBuf: QwenDevicePtr, topkGroupsOut: QwenDevicePtr,
-        startPos: Int, t: Int, maxGroups: Int, groupBudget: Int = 512, stream: CudaStream
+        posPtr: QwenDevicePtr = 0, startPos: Int, t: Int, maxGroups: Int, groupBudget: Int = 512, stream: CudaStream
     ) throws {
-        var qP = qIdx; var kcP = kCompCache; var scP = scoresBuf
-        var sp = UInt32(startPos); var mg = UInt32(maxGroups)
-        var params1: [UnsafeMutableRawPointer?] = [
-            withUnsafeMutablePointer(to: &qP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &kcP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &scP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &sp) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &mg) { UnsafeMutableRawPointer($0) },
-        ]
-        try launch(fnQsaIndexerScore, grid: (UInt32((maxGroups + 7) / 8), UInt32(t), 1), block: (256, 1, 1), stream: stream, params: &params1)
-
-        var tkP = topkGroupsOut; var gb = UInt32(groupBudget)
-        var params2: [UnsafeMutableRawPointer?] = [
-            withUnsafeMutablePointer(to: &scP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &tkP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &sp) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &mg) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &gb) { UnsafeMutableRawPointer($0) },
-        ]
-        try launch(fnQsaSelectTopk, grid: (UInt32(t), 1, 1), block: (256, 1, 1), stream: stream, params: &params2)
+        precondition(groupBudget > 0 && groupBudget <= maxGroups)
+        try launch(fnQsaIndexerScore, blocks: (maxGroups + 7) / 8, gridY: t, threads: 256, stream: stream,
+                   args: [qIdx, kCompCache, scoresBuf, posPtr, UInt64(startPos), UInt64(maxGroups)])
+        try launch(fnQsaSelectTopk, blocks: t, threads: 256, stream: stream,
+                   args: [scoresBuf, topkGroupsOut, posPtr, UInt64(startPos), UInt64(maxGroups), UInt64(groupBudget)])
     }
 
     public func qsaAttentionGated(
@@ -968,38 +1089,19 @@ public final class BlackwellKernels: @unchecked Sendable {
         outLow: QwenDevicePtr, outInject: QwenDevicePtr,
         kDim: Int, lowrank: Int, hasInject: Bool, invDiv: Float, t: Int, stream: CudaStream
     ) throws {
-        var xP = x; var wP = wStacked; var olP = outLow; var oiP = outInject
-        var kU = UInt32(kDim); var lrU = UInt32(lowrank); var tU = UInt32(t); var inv = invDiv
-        var params: [UnsafeMutableRawPointer?] = [
-            withUnsafeMutablePointer(to: &xP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &wP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &olP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &oiP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &kU) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &lrU) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &tU) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &inv) { UnsafeMutableRawPointer($0) },
-        ]
         let rows = lowrank + (hasInject ? 4 : 0)
-        try launch(fnHcMixDownSiluInject, grid: (UInt32((rows + 1) / 2), UInt32((t + 7) / 8), 1), block: (128, 1, 1), stream: stream, params: &params)
+        let packed = t <= 8 && kDim == 8192 ? packedPointer(wStacked, elements: rows * kDim) : 0
+        try launch(fnHcMixDownSiluInject, blocks: (rows + 1) / 2, gridY: (t + 7) / 8, threads: 128, stream: stream,
+                   args: [x, wStacked, outLow, outInject, UInt64(kDim), UInt64(lowrank), UInt64(t), UInt64(invDiv.bitPattern), packed])
     }
 
     public func hcMixUpReduce(
         wUp: QwenDevicePtr, low: QwenDevicePtr, hNorm: QwenDevicePtr, out: QwenDevicePtr,
         hiddenDim: Int, hcCount: Int, t: Int, stream: CudaStream
     ) throws {
-        var wP = wUp; var lP = low; var hP = hNorm; var oP = out
-        var hd = UInt32(hiddenDim); var hc = UInt32(hcCount); var tU = UInt32(t)
-        var params: [UnsafeMutableRawPointer?] = [
-            withUnsafeMutablePointer(to: &wP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &lP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &hP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &oP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &hd) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &hc) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &tU) { UnsafeMutableRawPointer($0) },
-        ]
-        try launch(fnHcMixUpReduce, grid: (UInt32((hiddenDim + 3) / 4), UInt32((t + 7) / 8), 1), block: (128, 1, 1), stream: stream, params: &params)
+        let packed = t <= 8 && hiddenDim * hcCount == 8192 ? packedPointer(wUp, elements: 8192 * 256) : 0
+        try launch(fnHcMixUpReduce, blocks: (hiddenDim + 3) / 4, gridY: (t + 7) / 8, threads: 128, stream: stream,
+                   args: [wUp, low, hNorm, out, UInt64(hiddenDim), UInt64(hcCount), UInt64(t), packed])
     }
 
     public func moePreprojFused(
@@ -1007,33 +1109,18 @@ public final class BlackwellKernels: @unchecked Sendable {
         routerLogits: QwenDevicePtr, sharedInter: QwenDevicePtr, sharedGateLogit: QwenDevicePtr,
         kDim: Int, t: Int, stream: CudaStream
     ) throws {
-        var wP = wPre; var xP = x; var rP = routerLogits; var siP = sharedInter; var sgP = sharedGateLogit
-        var kU = UInt32(kDim); var tU = UInt32(t)
-        var params: [UnsafeMutableRawPointer?] = [
-            withUnsafeMutablePointer(to: &wP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &xP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &rP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &siP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &sgP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &kU) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &tU) { UnsafeMutableRawPointer($0) },
-        ]
-        try launch(fnMoePreprojFused, grid: (385, UInt32((t + 7) / 8), 1), block: (64, 1, 1), stream: stream, params: &params)
+        let packed = t <= 8 && kDim == 2048 ? packedPointer(wPre, elements: 1281 * kDim) : 0
+        try launch(fnMoePreprojFused, blocks: 385, gridY: (t + 7) / 8, threads: 64, stream: stream,
+                   args: [wPre, x, routerLogits, sharedInter, sharedGateLogit, UInt64(kDim), UInt64(t), packed])
     }
 
     public func sharedDownFast(
         wDown: QwenDevicePtr, xInter: QwenDevicePtr, out: QwenDevicePtr,
         hiddenDim: Int, t: Int, stream: CudaStream
     ) throws {
-        var wP = wDown; var xP = xInter; var oP = out; var hd = UInt32(hiddenDim); var tU = UInt32(t)
-        var params: [UnsafeMutableRawPointer?] = [
-            withUnsafeMutablePointer(to: &wP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &xP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &oP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &hd) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &tU) { UnsafeMutableRawPointer($0) },
-        ]
-        try launch(fnSharedDownFast, grid: (UInt32((hiddenDim + 3) / 4), UInt32((t + 7) / 8), 1), block: (128, 1, 1), stream: stream, params: &params)
+        let packed = t <= 8 && hiddenDim == 2048 ? packedPointer(wDown, elements: hiddenDim * 512) : 0
+        try launch(fnSharedDownFast, blocks: (hiddenDim + 3) / 4, gridY: (t + 7) / 8, threads: 128, stream: stream,
+                   args: [wDown, xInter, out, UInt64(hiddenDim), UInt64(t), packed])
     }
 
     public func causalConv1dSiluStrided(
@@ -1438,24 +1525,25 @@ public final class BlackwellKernels: @unchecked Sendable {
 
     // ---- v4 GB10 / RTX Spark N1X Bandwidth-Optimal Launchers ----
 
+    /// Upper bound on eight-pair tiles. The first pair for each of at most
+    /// 256 experts uses a tile, and each further tile costs eight more pairs.
+    public static func moeTileCapacity(tokens: Int) -> Int {
+        precondition((1...256).contains(tokens))
+        return min(tokens * 8, 224 + tokens)
+    }
+
     public func moeBuildExpertGroups(
         expertIds: QwenDevicePtr,
         groupExpert: QwenDevicePtr,
         groupCount: QwenDevicePtr,
         groupPairs: QwenDevicePtr,
         totalPairs: Int,
+        routedExperts: QwenDevicePtr = 0,
         stream: CudaStream
     ) throws {
-        var idsP = expertIds; var geP = groupExpert; var gcP = groupCount; var gpP = groupPairs
-        var tpU = UInt32(totalPairs)
-        var params: [UnsafeMutableRawPointer?] = [
-            withUnsafeMutablePointer(to: &idsP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &geP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &gcP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &gpP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &tpU) { UnsafeMutableRawPointer($0) },
-        ]
-        try launch(fnMoeBuildExpertGroups, grid: (1, 1, 1), block: (64, 1, 1), stream: stream, params: &params)
+        precondition((1...2048).contains(totalPairs) && totalPairs % 8 == 0)
+        try launch(fnMoeBuildExpertGroups, blocks: 1, threads: 256, stream: stream,
+                   args: [expertIds, groupExpert, groupCount, groupPairs, UInt64(totalPairs), routedExperts])
     }
 
     public func nvfp4MoeGateUpSiluGrouped(
@@ -1477,7 +1565,7 @@ public final class BlackwellKernels: @unchecked Sendable {
             withUnsafeMutablePointer(to: &gsP) { UnsafeMutableRawPointer($0) },
             withUnsafeMutablePointer(to: &outP) { UnsafeMutableRawPointer($0) },
         ]
-        try launch(fnNvfp4MoeGateUpSiluGrouped, grid: (64, UInt32(t * 8), 1), block: (256, 1, 1), stream: stream, params: &params)
+        try launch(fnNvfp4MoeGateUpSiluGrouped, grid: (64, UInt32(Self.moeTileCapacity(tokens: t)), 1), block: (256, 1, 1), stream: stream, params: &params)
     }
 
     public func nvfp4MoeDownGrouped(
@@ -1505,7 +1593,7 @@ public final class BlackwellKernels: @unchecked Sendable {
             withUnsafeMutablePointer(to: &poP) { UnsafeMutableRawPointer($0) },
             withUnsafeMutablePointer(to: &hU) { UnsafeMutableRawPointer($0) },
         ]
-        try launch(fnNvfp4MoeDownGrouped, grid: (UInt32((hiddenDim + 15) / 16), UInt32(t * 8), 1), block: (256, 1, 1), stream: stream, params: &p1)
+        try launch(fnNvfp4MoeDownGrouped, grid: (UInt32((hiddenDim + 15) / 16), UInt32(Self.moeTileCapacity(tokens: t)), 1), block: (256, 1, 1), stream: stream, params: &p1)
 
         var shP = sharedOut; var sgP = sharedGate; var outP = out
         var p2: [UnsafeMutableRawPointer?] = [

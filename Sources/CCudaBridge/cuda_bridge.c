@@ -608,6 +608,11 @@ int32_t qwen_cuda_event_record(QwenEvent event, QwenStream stream) {
     return g.cuEventRecord(event, stream);
 }
 
+int32_t qwen_cuda_event_sync(QwenEvent event) {
+    ensure_ctx();
+    return g.cuEventSynchronize(event);
+}
+
 int32_t qwen_cuda_event_elapsed_ms(QwenEvent start, QwenEvent end, float* out_ms) {
     ensure_ctx();
     g.cuEventSynchronize(end);

@@ -33,6 +33,7 @@ public struct DFlash2DraftResult {
     public let proposalProbs: [[Float]]
     /// Draft GPU latency in milliseconds.
     public let draftMs: Double
+    internal let expectedTailGain: Float
 }
 
 /// Complete `RadixArk/Qwen4-35B-A3B-Dflash2` Block-Diffusion Speculative Drafter on RTX 5090!
@@ -64,6 +65,10 @@ public final class DFlash2Model: @unchecked Sendable {
     public let succCodebook: CudaBuffer          // [248320, 256] BF16
     public let hiddenProj: CudaBuffer            // [256, 2048] BF16
     public let totalWeightBytes: UInt64
+
+    internal var decodeMatrices: [CudaBuffer] {
+        [fc] + layers.flatMap { [$0.qkvProj, $0.oProj, $0.gateUpProj, $0.downProj] }
+    }
 
     // Sliding-window draft context KV ring buffers (5 layers x [2056, 2, 128] BF16 = 10.5 MiB!)
     internal let kRings: [CudaBuffer]
@@ -408,15 +413,17 @@ public final class DFlash2Model: @unchecked Sendable {
             let predHiddenNorm = blkNorm.ptr
             try kernels.stdRmsnorm(x: predHiddenSrc, w: finalNorm.ptr, out: predHiddenNorm, numGroups: 1, groupSize: Self.hiddenSize, t: Self.numProposals, eps: Self.eps, stream: stream)
 
-            try kernels.linearBF16(
-                cublas: cublas, w: targetWeights.lmHead.ptr, x: predHiddenNorm, y: unaryLogitsFull.ptr,
-                m: targetWeights.config.vocabSize, k: Self.hiddenSize, t: Self.numProposals, yIsF32: true, stream: stream
-            )
-            try kernels.topk16Rows(
-                logits: unaryLogitsFull.ptr, tmpVals: topkTmpVals.ptr, tmpIds: topkTmpIds.ptr,
-                outVals: topkVals.ptr, outIds: topkIds.ptr,
-                rows: Self.numProposals, vocabSize: targetWeights.config.vocabSize, stream: stream
-            )
+            try kernels.rankHead(
+                cublas: cublas, w: targetWeights.lmHead.ptr, x: predHiddenNorm, logits: unaryLogitsFull.ptr,
+                vocab: targetWeights.config.vocabSize, hidden: Self.hiddenSize, t: Self.numProposals,
+                k: Self.selectorTopK, ids: topkIds.ptr, stream: stream
+            ) {
+                try kernels.topk16Rows(
+                    logits: unaryLogitsFull.ptr, tmpVals: topkTmpVals.ptr, tmpIds: topkTmpIds.ptr,
+                    outVals: topkVals.ptr, outIds: topkIds.ptr,
+                    rows: Self.numProposals, vocabSize: targetWeights.config.vocabSize, stream: stream
+                )
+            }
             try kernels.linearBF16(
                 cublas: cublas, w: hiddenProj.ptr, x: predHiddenNorm, y: hProjOut.ptr,
                 m: Self.selectorRank, k: Self.hiddenSize, t: Self.numProposals, stream: stream
@@ -463,6 +470,7 @@ public final class DFlash2Model: @unchecked Sendable {
 
         let isGreedy = temperature <= 1e-5
         var prevCandIdx = 0
+        var prefixChance: Float = 1, firstFour: Float = 1, tail: Float = 0
 
         for e in 0..<Self.numProposals {
             let pIdx = (e == 0) ? 0 : prevCandIdx
@@ -475,6 +483,13 @@ public final class DFlash2Model: @unchecked Sendable {
                     let v = scorePtr[rowOff + c]
                     if v > bestV { bestV = v; bestC = c }
                 }
+                // A conservative estimate of the benefit of verifying slots
+                // 5...8. This only schedules work. The target still decides
+                // every emitted token, including the bonus prediction.
+                var mass: Float = 0
+                for j in 0..<Self.selectorTopK { mass += expf(scorePtr[rowOff + j] - bestV) }
+                prefixChance /= max(mass, 1)
+                if e < 3 { firstFour += prefixChance } else { tail += prefixChance }
                 prevCandIdx = bestC
                 draftTokens[e] = candIds2D[e][bestC]
                 var oneHot = [Float](repeating: 0.0, count: Self.selectorTopK)
@@ -516,7 +531,7 @@ public final class DFlash2Model: @unchecked Sendable {
             draftTokens: draftTokens,
             candidateIds: candIds2D,
             proposalProbs: qRows,
-            draftMs: draftMs
+            draftMs: draftMs, expectedTailGain: tail / firstFour
         )
     }
 }

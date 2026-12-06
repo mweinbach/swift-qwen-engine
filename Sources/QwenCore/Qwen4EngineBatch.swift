@@ -93,6 +93,7 @@ extension Qwen4Engine {
             let isLast = (chunkEnd == tokens.count)
 
             ngram.startPrefetch(inputIds: chunk, updateContext: true)
+            try state.waitForPrefillUpload()
             try weights.gatherEmbeddingsToDevice(
                 tokenIds: chunk, hostScratch: state.hostEmbedStage, deviceDst: state.tokEmbed, stream: stream
             )
@@ -107,6 +108,7 @@ extension Qwen4Engine {
                     let pleHost = try ngram.waitPrefetch()
                     memcpy(state.pleEmbedHost.rawPtr, pleHost.baseAddress!, t * cfg.hiddenSize * 2)
                     try state.pleEmbedDev.copyFromHostAsync(state.pleEmbedHost.rawPtr, bytes: t * cfg.hiddenSize * 2, on: stream)
+                    if !isLast { try state.markPrefillUpload(on: stream) }
                     try kernels.linearBF16(cublas: cublas, w: ple.keyProj.ptr, x: state.pleEmbedDev.ptr, y: state.pleKey.ptr, m: hcDim, k: cfg.hiddenSize, t: t, stream: stream)
                     try kernels.linearBF16(cublas: cublas, w: ple.valueProj.ptr, x: state.pleEmbedDev.ptr, y: state.pleVal.ptr, m: cfg.hiddenSize, k: cfg.hiddenSize, t: t, stream: stream)
                     try kernels.qwen4Rmsnorm(x: state.pleKey.ptr, w: ple.normKey.ptr, out: state.pleKeyNorm.ptr, numGroups: cfg.hcCount, groupSize: cfg.hiddenSize, t: t, weightShared: false, eps: cfg.rmsNormEps, stream: stream)
@@ -188,7 +190,7 @@ extension Qwen4Engine {
                 try kernels.sharedDownFast(wDown: moe.sharedDownProj.ptr, xInter: state.sharedGate.ptr, out: state.sharedOut.ptr, hiddenDim: cfg.hiddenSize, t: t, stream: stream)
 
                 let ep = try resolveExpertPointers(moe: moe, t: t)
-                if t >= 2 && t <= 8 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
+                if t >= 2 && t <= 256 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
                     try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: t * 8, stream: stream)
                     try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, t: t, stream: stream)
                     try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: t, stream: stream)
@@ -294,10 +296,6 @@ extension Qwen4Engine {
         try weights.gatherEmbeddingsToDevice(
             tokenIds: tokens, hostScratch: state.hostEmbedStage, deviceDst: state.tokEmbed, stream: stream
         )
-        try kernels.broadcastHc(
-            src: state.tokEmbed.ptr, dst: state.hyperStates.ptr,
-            hiddenDim: cfg.hiddenSize, hcCount: cfg.hcCount, t: b, stream: stream
-        )
 
         // 2. Helper to enqueue one batched transformer layer (100% CUDA-Graph safe for Layers 1..39!)
         func enqueueBatchLayer(_ l: Int) throws {
@@ -384,7 +382,7 @@ extension Qwen4Engine {
 
             let ep = try resolveExpertPointers(moe: moe, t: b)
             if b >= 2 && b <= 8 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
-                try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: b * 8, stream: stream)
+                try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: b * 8, routedExperts: state.routedExperts.ptr, stream: stream)
                 try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, t: b, stream: stream)
                 try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: b, stream: stream)
             } else {
@@ -399,8 +397,22 @@ extension Qwen4Engine {
             }
         }
 
-        // Run Layer 0 eagerly so Queue-Depth-64 NVMe SSD n-gram prefetch overlaps 100%!
-        try enqueueBatchLayer(0)
+        // Decouple the first layer from the graph that needs the SSD result.
+        func enqueueFirstLayer() throws {
+            try kernels.broadcastHc(
+                src: state.tokEmbed.ptr, dst: state.hyperStates.ptr,
+                hiddenDim: cfg.hiddenSize, hcCount: cfg.hcCount, t: b, stream: stream
+            )
+            try enqueueBatchLayer(0)
+        }
+        if let graph = batchFirstLayerGraphs[b] {
+            try graph.launch(on: stream)
+        } else {
+            try enqueueFirstLayer()
+            if weights.pinnedExpertLayers == 0 {
+                batchFirstLayerGraphs[b] = try? CudaGraphExec.capture(on: stream, enqueueFirstLayer)
+            }
+        }
 
         // Join overlapped NVMe SSD n-gram prefetch & H2D upload before Layer 1!
         let pleHost = try ngram.waitPrefetch()
@@ -413,16 +425,7 @@ extension Qwen4Engine {
                 try enqueueBatchLayer(l)
             }
             try runHyperConnectionMix(hc: weights.finalHCMixer, t: b, computeInject: false, skipNorm: true)
-            try kernels.linearBF16(
-                cublas: cublas, w: weights.lmHead.ptr, x: state.mixedIn.ptr, y: state.logits.ptr,
-                m: cfg.vocabSize, k: cfg.hiddenSize, t: b, yIsF32: true, stream: stream
-            )
-            if allGreedy {
-                try kernels.argmaxRows(
-                    logits: state.logits.ptr, blkMax: state.argmaxBlkMax.ptr, blkIdx: state.argmaxBlkIdx.ptr,
-                    outTokens: state.argmaxOut.ptr, rows: b, vocabSize: cfg.vocabSize, stream: stream
-                )
-            }
+            try projectTargetHead(x: state.mixedIn.ptr, rows: b, greedy: allGreedy)
         }
 
         if weights.pinnedExpertLayers == 0 {
@@ -458,6 +461,7 @@ extension Qwen4Engine {
             }
             let res = BatchGenerationResult(id: req.id, reasoning: r, answer: a, metrics: m)
             let bm = BatchGenerationMetrics(
+                decodeWork: m.decodeWork,
                 batchSize: 1,
                 totalPromptTokens: m.promptTokens,
                 totalGeneratedTokens: m.generatedTokens,
@@ -474,12 +478,15 @@ extension Qwen4Engine {
         var totalGenToks = 0
         var totalPrefillMs = 0.0
         var totalDecodeMs = 0.0
+        var work = DecodeWork()
 
         execLock.lock()
         defer { execLock.unlock() }
         resetCancel()
 
         // Process in GPU parallel waves of up to `maxBatchSlots` (8)
+        try state.routedExperts.zero(on: stream)
+        try kernels.resetHeadCounts(on: stream)
         var waveStart = 0
         while waveStart < requests.count {
             let waveEnd = min(requests.count, waveStart + maxBatchSlots)
@@ -601,6 +608,9 @@ extension Qwen4Engine {
                 try forwardBatchedDecodeStep(activeSlots: activeSlots, tokens: activeTokens, allGreedy: allGreedy)
 
                 let b = activeIndices.count
+                work.steps += 1
+                work.sequences += b
+                if b == 1 { work.expertReads += weights.config.numLayers * weights.config.numExpertsPerTok }
                 var sampledTokens = [Int32](repeating: tokenizer.eosTokenId, count: b)
                 if allGreedy {
                     try state.argmaxOut.copyToHostAsync(state.hostArgmax.rawPtr, bytes: b * 4, on: stream)
@@ -665,6 +675,7 @@ extension Qwen4Engine {
                     items[idx].metrics.generatedTokens += 1
                     items[idx].metrics.decodeMs = waveDecMs
                     totalGenToks += 1
+                    work.outputTokens += 1
 
                     let (rD, aD) = items[idx].parser.push(tokenId: tok, tokenizer: tokenizer)
                     items[idx].fullReasoning += rD
@@ -721,8 +732,11 @@ extension Qwen4Engine {
         }
 
         let totalWallMs = Double(DispatchTime.now().uptimeNanoseconds &- tBatchStart) / 1e6
+        work.expertReads += try readRoutedExperts()
+        try recordHeadCounts(into: &work)
         let finalResults = allResults.compactMap { $0 }
         let bm = BatchGenerationMetrics(
+            decodeWork: work,
             batchSize: requests.count,
             totalPromptTokens: totalPromptToks,
             totalGeneratedTokens: totalGenToks,

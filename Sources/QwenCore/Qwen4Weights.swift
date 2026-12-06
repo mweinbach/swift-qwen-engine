@@ -146,10 +146,11 @@ public struct VramBreakdown: Sendable {
     public var dflash2GiB: Double = 0
     public var kvAndStatesGiB: Double = 0
     public var scratchGiB: Double = 0
+    public var decodeCacheGiB: Double = 0
     public var residentExpertLayers: Int = 40
     public var pinnedExpertLayers: Int = 0
     public var totalEngineGiB: Double {
-        nvfp4ExpertsGiB + bf16DenseGiB + lmHeadGiB + dflash2GiB + kvAndStatesGiB + scratchGiB
+        nvfp4ExpertsGiB + bf16DenseGiB + lmHeadGiB + dflash2GiB + kvAndStatesGiB + scratchGiB + decodeCacheGiB
     }
 
     public init() {}
@@ -172,6 +173,22 @@ public final class Qwen4Weights: @unchecked Sendable {
     public let vramBytesExperts: UInt64
     public let vramBytesDense: UInt64
     public let vramBytesLmHead: UInt64
+
+    /// Immutable BF16 matrices read by the decode and verification kernels.
+    internal var decodeMatrices: [CudaBuffer] {
+        var result = [lmHead, finalHCMixer.mixDownAndInject, finalHCMixer.mixUp]
+        for layer in layers {
+            result += [layer.attnHC.mixDownAndInject, layer.attnHC.mixUp,
+                       layer.mlpHC.mixDownAndInject, layer.mlpHC.mixUp,
+                       layer.moe.moePreProj, layer.moe.sharedDownProj]
+            if let ple = layer.ple { result += [ple.keyProj, ple.valueProj] }
+            switch layer.mixer {
+            case .linear(let gdn): result += [gdn.inProjQkvZ, gdn.outProj]
+            case .sparseAttn(let qsa): result += [qsa.inProjQkvIdx, qsa.oProj]
+            }
+        }
+        return result
+    }
 
     public init(
         modelDir: String,
