@@ -50,46 +50,53 @@ Measured locally on **NVIDIA GeForce RTX 5090 (SM 12.0, 170 SMs, CUDA Driver 13.
 
 Measured on the 6,144-core RTX Spark N1X with 48 SMs, a 24 MiB L2 cache, CUDA driver 13.5 and Swift 6.4.2. CUDA reported 62.5 GiB of addressable memory. All 40 NVFP4 expert layers stayed resident. With an 8,192-token context and DFlash2 loaded, the engine reported 26.23 GiB allocated, including a 3.95 GiB decode cache. The 19.07 GiB n-gram table stays on SSD.
 
-### Bandwidth and decode limits
+### DFlash2 peak and measured speed
 
-The machine reports 9,400 MT/s. [NVIDIA specifies a 256-bit memory bus](https://www.nvidia.com/en-us/products/rtx-spark/specifications/) and [rates the shared interface at 300 GB/s](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/1.0.0/overview.html). That gives `9.4 billion transfers/s × 256 bits ÷ 8 = 300.8 GB/s`. The full 1.017 GB BF16 vocabulary projection sustained **281.9 GB/s** in `microbench`. The nominal AI compute rating alone cannot predict token throughput because each decode pass streams several gigabytes of weights.
+**The best-case bandwidth estimate is 513.3 tokens/s with DFlash2.** A deliberately repetitive prompt reached **302.3 tokens/s** with all 224 proposals accepted. One math question reached 181.7 tokens/s, a Swift coding request 171.3 and technical prose 82.9. These are single-sequence decode rates after the first token. In the [paired quality evaluations](Benchmarks/Quality-Results.md), all three Spark builds produced identical token streams on 2,322 public test questions. A separate greedy reference with packing and screening disabled also matched on all 100 questions checked.
 
-[DecodeRoofline.swift](Sources/QwenCore/DecodeRoofline.swift) estimates **tokens/s = peak GB/s × output tokens per pass ÷ GB per pass**. GB uses decimal units, GiB uses binary units. The estimate counts each active matrix and distinct routed expert once per pass, plus recurrent state reads and writes, draft matrices, and the BF16 rows checked after screening. It excludes KV and activation traffic, n-gram I/O, compute, launch latency and CPU contention for the shared memory bus. It is an optimistic estimate for a given execution trace. Longer contexts and different draft acceptance rates change the result.
+The machine reports 9,400 MT/s. [NVIDIA specifies a 256-bit memory bus and 1 PFLOP of AI performance for this GPU](https://www.nvidia.com/en-us/products/rtx-spark/specifications/) and [rates the shared interface at 300 GB/s](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/1.0.0/overview.html). This gives `9.4 billion transfers/s × 256 bits ÷ 8 = 300.8 GB/s`. The full 1.017 GB BF16 vocabulary projection sustained **281.9 GB/s** in `microbench`. Each pass mixes BF16 projections, NVFP4 expert weights, FP32 accumulation and token selection. The advertised AI compute rate alone cannot predict how fast these passes stream weights.
 
-Each expert has three matrices of `2,048 × 512` weights. At four bits per weight, one scale byte per 16 weights and one four-byte global scale per matrix, each distinct expert costs `3 × (524,288 + 65,536 + 4) = 1,769,484 bytes` per layer. The recurrent state occupies `30 × 32 × 128 × 128 × 4 = 62,914,560 bytes` per sequence. Ordinary decode reads and writes it once. Speculative verification reads it once more before replaying the accepted prefix.
+[DecodeRoofline.swift](Sources/QwenCore/DecodeRoofline.swift) computes two estimates from the loaded weights, enabled caches and device bandwidth. Both use decimal GB and count each active matrix and each distinct expert once per pass. They omit activation and KV traffic, compute time, launches, SSD access and CPU contention for shared bandwidth. They model streaming traffic, so they cannot account for every L2 hit or repeated read.
 
-- **One greedy token per pass.** The old layout read 4.634 GB of dense weights and vocabulary, plus 0.566 GB for eight experts in each of 40 layers and 0.126 GB of recurrent state traffic. The resulting 5.326 GB per token gave a 56.5 tok/s limit. Lossless packing and vocabulary screening lowered the first term to 3.128 GB, or roughly 3.820 GB total and **79 tok/s**.
-- **Speculative math.** The measured run emitted 158 tokens after prefill in 29 passes, averaging 32.68 distinct experts per layer. Each pass cost an estimated 6.452 GB including 0.822 GB for the drafter. That gives **254.0 tok/s**. Output counts include only emitted tokens, so a step that finds the end of a sequence still costs time.
-- **Eight requests.** With finished requests removed, the batch averaged 7.24 output tokens per pass and 46.35 distinct experts per layer. At 7.323 GB per pass the estimated limit was **297.5 tok/s** across all requests.
+- **Ideal eight-token block.** The target accepts all seven draft proposals and supplies a bonus token. All positions use the same eight experts per layer. Both vocabulary projections need only their minimum exact BF16 checks. The target reads 3.128 GB, the drafter 0.805 GB, the experts 0.566 GB and recurrent state 0.189 GB. That gives `4.688 GB ÷ 300.8 GB/s = 15.59 ms` per block, or `8 × 300.8 ÷ 4.688 ≈ 513.3 tokens/s`.
+- **Limit for the actual prompt.** The engine records how many tokens it emitted, which experts it read and how many vocabulary rows it scored exactly. Even with perfect acceptance, the repetitive test averaged 15.75 experts per layer and 5.270 GB per block. The resulting estimate was **456.6 tokens/s**. The measured 302.3 tokens/s is 66.2% of that estimate and 58.9% of the ideal. On the math question, 158 tokens in 29 passes with 32.68 experts per layer cost 6.452 GB per pass, giving **254.0 tokens/s**.
+
+The repetitive test took 26.46 ms per block. Its measured routing and vocabulary checks lift the minimum from 15.59 to 17.52 ms. The remaining 8.94 ms includes time below peak memory bandwidth and work this model omits. Perfect draft acceptance alone cannot close that gap.
+
+Each expert has three matrices of `2,048 × 512` weights, with four bits per weight, one scale byte per 16 weights and a four-byte global scale per matrix. Each distinct expert costs `3 × (524,288 + 65,536 + 4) = 1,769,484 bytes` per layer. The recurrent state occupies `30 × 32 × 128 × 128 × 4 = 62,914,560 bytes` per sequence. Ordinary decode reads and writes it once. Speculative verification reads it once more before replaying the accepted prefix. With eight experts per layer, ordinary decode streams about 3.820 GB per token for a **78.8 tokens/s** bandwidth estimate.
 
 ### Measured decode rates
 
-All rates are tokens/s after the first token of each request. The first two columns compare the first run after loading each build. The baseline is commit `413a1d2`, recalculated to exclude the token emitted during prefill. Warm rates are medians of the next three runs in one process. Limits use the optimized build's actual routing, including end-of-sequence work. The math prompt is one GSM8K example.
+The previous build is `7c7349e`. Warm columns use the median of the three runs after the first run in each process, except the long prompt which has only one warm run. All rates are tokens/s. The last two columns use the measured expert routing, draft acceptance and output counts, including the cost of detecting the end of a sequence. The new kernels reduce shared-memory conflicts in grouped MoE projections and select the draft's top 16 candidates with warp reductions.
 
-| Workload | Previous | Optimized | Gain | Warm | Estimated limit | Warm / limit |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Greedy, math | 45.5 | 60.6 | +33.2% | 60.6 | 78.3 | 77.4% |
-| Greedy, Swift code | 44.8 | 60.7 | +35.6% | 61.1 | 78.8 | 77.5% |
-| Greedy, technical prose | 44.5 | 60.8 | +36.7% | 61.0 | 78.8 | 77.4% |
-| DFlash2, math | 142.3 | 177.3 | +24.6% | 179.8 | 254.0 | 70.8% |
-| DFlash2, Swift code | 128.5 | 165.4 | +28.7% | 169.2 | 239.3 | 70.7% |
-| DFlash2, technical prose | 57.9 | 80.6 | +39.2% | 81.8 | 113.6 | 72.0% |
-| Batch suite, 1 request with DFlash2 | 154.4 | 192.8 | +24.9% | 196.6 | 279.7 | 70.3% |
-| Batch suite, 4 requests combined | 134.1 | 161.2 | +20.3% | 163.0 | 209.0 | 78.0% |
-| Batch suite, 8 requests combined | 195.3 | 224.6 | +15.0% | 227.7 | 297.5 | 76.5% |
+| Workload | Previous warm | New first | New warm | Prompt limit | Warm / limit |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| DFlash2, repeated word | 293.3 | 298.3 | **302.3** | 456.6 | 66.2% |
+| DFlash2, math | 179.8 | 178.2 | **181.7** | 254.0 | 71.5% |
+| DFlash2, Swift code | 169.2 | 167.2 | **171.3** | 239.3 | 71.6% |
+| DFlash2, technical prose | 81.8 | 81.8 | **82.9** | 113.6 | 73.0% |
+| DFlash2, 3,129-token prompt | 134.3 | 131.3 | **133.8** | 225.4 | 59.4% |
+| Greedy, math | 60.6 | 60.4 | 60.8 | 78.3 | 77.7% |
+| Greedy, Swift code | 61.1 | 61.0 | 61.3 | 78.8 | 77.8% |
+| Greedy, technical prose | 61.0 | 60.8 | 61.0 | 78.8 | 77.4% |
+| Batch suite, 1 request with DFlash2 | 196.6 | 190.7 | 200.1 | 279.7 | 71.5% |
+| Batch suite, 4 requests combined | 163.0 | 161.2 | 163.9 | 209.0 | 78.4% |
+| Batch suite, 8 requests combined | 227.7 | 224.9 | 228.2 | 297.5 | 76.7% |
 
-On the separate 3,129-token prompt, the previous build's greedy and speculative outputs diverged at token zero. The current build gave matching IDs in both runs. First-run prefill was 772.9 tok/s, greedy decode was 50.8 tok/s and DFlash2 was 127.8 tok/s. The second run reached 51.0 and 134.3 tok/s respectively. The engine waits for the preceding asynchronous upload before reusing pinned prompt buffers and uses deterministic sparse attention selection.
+The repeated word was selected for maximum draft acceptance in a small sweep. It measures the best case we found on this machine. The other rows each represent one prompt or one fixed batch. Small differences can reflect run-to-run variation, especially the 0.5 tokens/s decrease on the long prompt. On that prompt, the current build reached 824.6 tokens/s during first-run prefill. Greedy and speculative output IDs matched in both runs.
+
+For historical context, the earlier `413a1d2` build delivered 142.3, 128.5 and 57.9 tokens/s on the first DFlash2 runs of math, code and prose, respectively, after excluding the prefill token. Its outputs diverged on the long prompt. The engine now waits before reusing pinned prompt buffers and selects sparse attention positions deterministically.
 
 ### Reproduce and inspect
 
-Run [Measure-Spark.ps1](Benchmarks/Measure-Spark.ps1) from PowerShell after building the release CLI. It uses high reasoning effort, an 8,192-token context, up to 192 generated tokens on short prompts and 96 on long or batched inputs.
+Run [Measure-Spark.ps1](Benchmarks/Measure-Spark.ps1) from PowerShell after building the release CLI. It uses an 8,192-token context. The repeated-word case disables reasoning and requests 257 tokens, one at prefill and 32 full decode blocks. Other cases use high reasoning effort with up to 192 generated tokens on short prompts and 96 on long or batched inputs.
 
 ```powershell
-.\Benchmarks\Measure-Spark.ps1 -Cases math,code,prose,batch -Repeat 4 -CheckReference
+.\Benchmarks\Measure-Spark.ps1 -Cases peak,math,code,prose,batch -Repeat 4 -CheckReference
 .\Benchmarks\Measure-Spark.ps1 -Cases long -Repeat 2 -CheckReference
 ```
 
-`bench` compares every DFlash2 token with greedy output and checks prefix restoration. Both benchmark commands compare token IDs across repeats. `-CheckReference` also compares per-sequence token digests with a separate run using original BF16 weights and full-width drafting. All five cases matched on this device.
+`bench` compares every DFlash2 token with greedy output and checks prefix restoration. Both benchmark commands compare token IDs across repeats. `-CheckReference` also compares per-sequence token digests with a separate run using original BF16 weights and full-width drafting. All six cases matched on this device. To compare quality against earlier builds on public tasks, run [Evaluate-Quality.py](Benchmarks/Evaluate-Quality.py) as described in the [evaluation report](Benchmarks/Quality-Results.md).
 
 - The engine builds the optional N1X cache only with all expert layers resident and enough free space to leave at least 4 GiB or the configured reserve, whichever is larger. `QWEN_PACK_BF16=0` disables the cache and the index. Each 256-weight tile retains every BF16 mantissa bit and stores an exponent offset. Tiles too wide for the offset use the original matrix.
 - A six-bit vocabulary index bounds the best possible score of each row. The engine recomputes every possible winner, including ties, with the original BF16 weights. This applies to greedy selection and the draft top 16. Sampling still uses the full target logits. Set `QWEN_HEAD_INDEX=0` to keep lossless packing and skip screening.
