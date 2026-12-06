@@ -23,6 +23,10 @@ typedef struct {
     int32_t major;
     int32_t minor;
     int32_t sm_count;
+    int32_t l2_cache_bytes;
+    int32_t is_integrated;
+    int32_t mem_bus_width_bits;
+    int32_t mem_clock_khz;
     uint64_t total_vram;
     uint64_t free_vram;
     int32_t driver_version;

@@ -277,7 +277,7 @@ public final class Qwen4Weights: @unchecked Sendable {
         memcpy(embPin.rawPtr, embPtr, embEntry.byteCount)
         self.embedTokensPinned = embPin
 
-        onProgress?(0.03, "Uploading lm_head & final HC mixer to RTX 5090 (plan: \(residentLimit)/40 NVFP4 layers in VRAM)...")
+        onProgress?(0.03, "Uploading lm_head & final HC mixer to GPU (plan: \(residentLimit)/40 NVFP4 layers in VRAM)...")
         let lmHeadBuf = try uploadBuffer("lm_head.weight", countAsDense: false)
         self.lmHead = lmHeadBuf
         self.vramBytesLmHead = UInt64(lmHeadBuf.byteCount)

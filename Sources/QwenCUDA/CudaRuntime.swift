@@ -23,12 +23,23 @@ public struct GpuInfo: Sendable {
     public let computeMajor: Int32
     public let computeMinor: Int32
     public let smCount: Int32
+    public let l2CacheBytes: Int32
+    public let isIntegrated: Bool
+    public let memBusWidthBits: Int32
+    public let memClockKhz: Int32
     public let totalVramBytes: UInt64
     public let freeVramBytes: UInt64
     public let driverVersion: Int32
 
     public var computeCapString: String { "\(computeMajor).\(computeMinor)" }
     public var cudaDriverString: String { "\(driverVersion / 1000).\((driverVersion % 1000) / 10)" }
+    public var isUnifiedMemoryBlackwell: Bool {
+        isIntegrated || (computeMajor == 12 && computeMinor == 1)
+    }
+    public var theoreticalBandwidthGBs: Double {
+        guard memClockKhz > 0 && memBusWidthBits > 0 else { return 0 }
+        return Double(memClockKhz) * 1000.0 * 2.0 * (Double(memBusWidthBits) / 8.0) / 1e9
+    }
 }
 
 public struct GpuTelemetry: Sendable {
@@ -71,6 +82,10 @@ public final class CudaDevice: @unchecked Sendable {
             computeMajor: raw.major,
             computeMinor: raw.minor,
             smCount: raw.sm_count,
+            l2CacheBytes: raw.l2_cache_bytes,
+            isIntegrated: raw.is_integrated != 0,
+            memBusWidthBits: raw.mem_bus_width_bits,
+            memClockKhz: raw.mem_clock_khz,
             totalVramBytes: raw.total_vram,
             freeVramBytes: raw.free_vram,
             driverVersion: raw.driver_version

@@ -52,6 +52,10 @@ typedef void* CUgraph;
 typedef void* CUgraphExec;
 
 #define CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT 16
+#define CU_DEVICE_ATTRIBUTE_INTEGRATED 18
+#define CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE 36
+#define CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH 37
+#define CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE 38
 #define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR 75
 #define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR 76
 #define CU_MEMHOSTALLOC_PORTABLE 0x01
@@ -230,23 +234,68 @@ static inline __attribute__((always_inline)) void ensure_ctx(void) {
 }
 
 #ifdef _WIN32
+static QwenLibHandle try_load_win_dll_from_dir(const char* dir, const char* name) {
+    char full[512];
+    snprintf(full, sizeof(full), "%s\\%s", dir, name);
+    HMODULE m = LoadLibraryExA(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (m) {
+        // Ensure sibling runtime DLLs (e.g. nvrtc-builtins64_135.dll, cublasLt64_13.dll) resolve cleanly
+        SetDllDirectoryA(dir);
+    }
+    return m;
+}
+
 static QwenLibHandle load_cuda_lib_candidates(const char* const* names, int count) {
     const char* cuda_path = getenv("CUDA_PATH");
+    const char* user_profile = getenv("USERPROFILE");
+    const char* local_app = getenv("LOCALAPPDATA");
+    char exe_dir[512] = {0};
+    DWORD exe_len = GetModuleFileNameA(NULL, exe_dir, (DWORD)(sizeof(exe_dir) - 1));
+    if (exe_len > 0) {
+        char* slash = strrchr(exe_dir, '\\');
+        if (slash) *slash = '\0';
+        else exe_dir[0] = '\0';
+    }
+    const char* subdirs[] = { "bin\\arm64", "bin\\x64", "bin" };
+    const char* vers[] = { "v13.5", "v13.4", "v13.2", "v13.1", "v13.0", "v12.9", "v12.8" };
+
     for (int i = 0; i < count; ++i) {
         HMODULE m = LoadLibraryA(names[i]);
         if (m) return m;
-        if (cuda_path && cuda_path[0]) {
-            char full[512];
-            snprintf(full, sizeof(full), "%s\\bin\\%s", cuda_path, names[i]);
-            m = LoadLibraryA(full);
+        if (exe_dir[0]) {
+            m = try_load_win_dll_from_dir(exe_dir, names[i]);
             if (m) return m;
         }
-        const char* vers[] = { "v13.0", "v12.9", "v12.8" };
-        for (int v = 0; v < 3; ++v) {
-            char fb[512];
-            snprintf(fb, sizeof(fb), "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%s\\bin\\%s", vers[v], names[i]);
-            m = LoadLibraryA(fb);
+        if (cuda_path && cuda_path[0]) {
+            for (int s = 0; s < 3; ++s) {
+                char dir[512];
+                snprintf(dir, sizeof(dir), "%s\\%s", cuda_path, subdirs[s]);
+                m = try_load_win_dll_from_dir(dir, names[i]);
+                if (m) return m;
+            }
+        }
+        if (user_profile && user_profile[0]) {
+            const char* user_dirs[] = { "cuda-13.5-arm64\\bin", "cuda-13.5\\bin", "cuda\\bin" };
+            for (int u = 0; u < 3; ++u) {
+                char dir[512];
+                snprintf(dir, sizeof(dir), "%s\\%s", user_profile, user_dirs[u]);
+                m = try_load_win_dll_from_dir(dir, names[i]);
+                if (m) return m;
+            }
+        }
+        if (local_app && local_app[0]) {
+            char dir[512];
+            snprintf(dir, sizeof(dir), "%s\\CUDA\\bin", local_app);
+            m = try_load_win_dll_from_dir(dir, names[i]);
             if (m) return m;
+        }
+        for (int v = 0; v < (int)(sizeof(vers) / sizeof(vers[0])); ++v) {
+            for (int s = 0; s < 3; ++s) {
+                char dir[512];
+                snprintf(dir, sizeof(dir), "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%s\\%s", vers[v], subdirs[s]);
+                m = try_load_win_dll_from_dir(dir, names[i]);
+                if (m) return m;
+            }
         }
     }
     return NULL;
@@ -411,6 +460,10 @@ int32_t qwen_cuda_init(int32_t device_ordinal, QwenGpuInfo* out_info, char* err_
         g.cuDeviceGetAttribute(&out_info->major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
         g.cuDeviceGetAttribute(&out_info->minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
         g.cuDeviceGetAttribute(&out_info->sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
+        g.cuDeviceGetAttribute(&out_info->l2_cache_bytes, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev);
+        g.cuDeviceGetAttribute(&out_info->is_integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, dev);
+        g.cuDeviceGetAttribute(&out_info->mem_bus_width_bits, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, dev);
+        g.cuDeviceGetAttribute(&out_info->mem_clock_khz, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, dev);
         g.cuDriverGetVersion(&out_info->driver_version);
         size_t free_b = 0, tot_b = 0;
         g.cuMemGetInfo_v2(&free_b, &tot_b);

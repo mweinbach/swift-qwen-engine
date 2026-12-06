@@ -48,7 +48,7 @@ private struct CLIArgs {
     var seed: UInt64 = 42
     var tapMode: DFlashTapMode = .nextAttnMixed
     var maxSeqLen: Int = 16_384
-    var ngramCacheMiB: Int = 512
+    var ngramCacheMiB: Int? = nil
     var directSSD: Bool = false
     var host: String = "127.0.0.1"
     var port: UInt16 = 8080
@@ -150,11 +150,16 @@ private func runSelfTest(_ cfg: CLIArgs) throws {
     let cublas = try CublasHandle(stream: stream)
     let kernels = try BlackwellKernels(device: dev)
     let tel = dev.pollTelemetry()
-    print(String(format: "[GPU] %@ (SM %@, %d SMs, CUDA Driver %@)",
-                 dev.info.name, dev.info.computeCapString, dev.info.smCount, dev.info.cudaDriverString))
+    print(String(format: "[GPU] %@ (SM %@, %d SMs, L2 %.1f MiB, %@ Memory, Bus %d-bit @ %.0f MHz, CUDA Driver %@)",
+                 dev.info.name, dev.info.computeCapString, dev.info.smCount,
+                 Double(dev.info.l2CacheBytes) / (1024.0 * 1024.0),
+                 dev.info.isUnifiedMemoryBlackwell ? "Unified" : "Discrete",
+                 dev.info.memBusWidthBits, Double(dev.info.memClockKhz) / 1000.0,
+                 dev.info.cudaDriverString))
     if tel.ok {
-        print(String(format: "[NVML] Temp %u°C | Power %.1f/%.0fW | VRAM %.2f/%.2f GiB | SM %u MHz",
-                     tel.tempC, tel.powerW, tel.powerLimitW, tel.vramUsedGiB, tel.vramTotalGiB, tel.smClockMhz))
+        let pwrStr = tel.powerLimitW > 0 ? String(format: "%.1f/%.0fW", tel.powerW, tel.powerLimitW) : String(format: "%.1fW", tel.powerW)
+        print(String(format: "[NVML] Temp %u°C | Power %@ | VRAM %.2f/%.2f GiB | SM %u MHz",
+                     tel.tempC, pwrStr, tel.vramUsedGiB, tel.vramTotalGiB, tel.smClockMhz))
     }
 
     // 1a. Verify Qwen4 0-centered RMSNorm vs CPU FP32
@@ -366,6 +371,114 @@ private func runSelfTest(_ cfg: CLIArgs) throws {
         }
     }
 
+    // 1d. Verify v4 Grouped NVFP4 MoE (T=8, H=2048, I=512 with overlapping experts) vs Ungrouped Reference
+    do {
+        let H = 2048, I = 512, T = 8, topK = 8, numE = 32
+        var wGu = [UInt8](repeating: 0, count: numE * 2 * I * (H / 2))
+        var sGu = [UInt8](repeating: 0x38, count: numE * 2 * I * (H / 16))
+        var s2Gu = [Float](repeating: 0.25, count: numE * 2)
+        var wDn = [UInt8](repeating: 0, count: numE * H * (I / 2))
+        var sDn = [UInt8](repeating: 0x38, count: numE * H * (I / 16))
+        var s2Dn = [Float](repeating: 0.125, count: numE)
+        for i in stride(from: 0, to: wGu.count, by: 17) { wGu[i] = UInt8(((i * 7 + 3) & 0x0F) | (((i * 11 + 5) & 0x0F) << 4)) }
+        for i in stride(from: 0, to: sGu.count, by: 7) { sGu[i] = UInt8(0x32 + (i % 10)) }
+        for i in stride(from: 0, to: wDn.count, by: 13) { wDn[i] = UInt8(((i * 5 + 1) & 0x0F) | (((i * 9 + 2) & 0x0F) << 4)) }
+        for i in stride(from: 0, to: sDn.count, by: 5) { sDn[i] = UInt8(0x32 + (i % 10)) }
+        for i in 0..<s2Gu.count { s2Gu[i] = 0.2 + 0.01 * Float(i % 7) }
+        for i in 0..<s2Dn.count { s2Dn[i] = 0.1 + 0.01 * Float(i % 5) }
+
+        var hx = [UInt16](repeating: 0, count: T * H)
+        for i in 0..<hx.count { hx[i] = f32ToBf16(sinf(Float(i) * 0.013) * 0.4) }
+        var hShOut = [UInt16](repeating: 0, count: T * H)
+        for i in 0..<hShOut.count { hShOut[i] = f32ToBf16(cosf(Float(i) * 0.019) * 0.1) }
+        let hShGate: [Float] = [0.2, -0.4, 0.7, -0.1, 0.3, 0.5, -0.6, 0.0]
+
+        // Realistic overlapping experts across T=8 tokens (distinct per token, shared across tokens)
+        var hIds = [Int32](repeating: 0, count: T * topK)
+        var hWts = [Float](repeating: 0, count: T * topK)
+        for t in 0..<T {
+            for k in 0..<topK {
+                hIds[t * topK + k] = Int32((t * 3 + k * 2) % numE)
+                hWts[t * topK + k] = 0.05 + 0.02 * Float(k)
+            }
+        }
+        func up<U>(_ arr: [U]) throws -> CudaBuffer {
+            let b = try CudaBuffer(bytes: arr.count * MemoryLayout<U>.stride)
+            try arr.withUnsafeBytes { try b.copyFromHost($0.baseAddress!, bytes: $0.count) }
+            return b
+        }
+        let dX = try up(hx), dWGu = try up(wGu), dSGu = try up(sGu), dS2Gu = try up(s2Gu)
+        let dWDn = try up(wDn), dSDn = try up(sDn), dS2Dn = try up(s2Dn)
+        let dIds = try up(hIds), dWts = try up(hWts), dShOut = try up(hShOut), dShGate = try up(hShGate)
+        let dInterRef = try CudaBuffer(bytes: T * topK * I * 2), dOutRef = try CudaBuffer(bytes: T * H * 2)
+        let dInterGrp = try CudaBuffer(bytes: T * topK * I * 2), dOutGrp = try CudaBuffer(bytes: T * H * 2)
+        let dGE = try CudaBuffer(bytes: 64 * 4), dGC = try CudaBuffer(bytes: 64 * 4), dGP = try CudaBuffer(bytes: 64 * 8)
+        let dPartial = try CudaBuffer(bytes: T * topK * H * 4)
+
+        try kernels.nvfp4MoeGateUpSilu(x: dX.ptr, expertIds: dIds.ptr, gateUpFp4: dWGu.ptr, gateUpScales: dSGu.ptr, gateUpGscale: dS2Gu.ptr, outInter: dInterRef.ptr, hiddenDim: H, interDim: I, topK: topK, t: T, stream: stream)
+        try kernels.nvfp4MoeDownReduce(inter: dInterRef.ptr, expertIds: dIds.ptr, expertWeights: dWts.ptr, downFp4: dWDn.ptr, downScales: dSDn.ptr, downGscale: dS2Dn.ptr, sharedOut: dShOut.ptr, sharedGate: dShGate.ptr, out: dOutRef.ptr, hiddenDim: H, interDim: I, topK: topK, t: T, stream: stream)
+
+        try kernels.moeBuildExpertGroups(expertIds: dIds.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, totalPairs: T * topK, stream: stream)
+        try kernels.nvfp4MoeGateUpSiluGrouped(x: dX.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, gateUpFp4: dWGu.ptr, gateUpScales: dSGu.ptr, gateUpGscale: dS2Gu.ptr, outInter: dInterGrp.ptr, t: T, stream: stream)
+        try kernels.nvfp4MoeDownGrouped(inter: dInterGrp.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, expertWeights: dWts.ptr, downFp4: dWDn.ptr, downScales: dSDn.ptr, downGscale: dS2Dn.ptr, partialOut: dPartial.ptr, sharedOut: dShOut.ptr, sharedGate: dShGate.ptr, out: dOutGrp.ptr, hiddenDim: H, t: T, stream: stream)
+        try stream.synchronize()
+
+        var outRef = [UInt16](repeating: 0, count: T * H), outGrp = [UInt16](repeating: 0, count: T * H)
+        try outRef.withUnsafeMutableBytes { try dOutRef.copyToHost($0.baseAddress!, bytes: $0.count) }
+        try outGrp.withUnsafeMutableBytes { try dOutGrp.copyToHost($0.baseAddress!, bytes: $0.count) }
+        var maxErr: Float = 0
+        for i in 0..<(T * H) { maxErr = max(maxErr, abs(bf16ToF32(outRef[i]) - bf16ToF32(outGrp[i]))) }
+        print(String(format: "[TEST] nvfp4_moe_grouped vs ungrouped (T=8):       max_err = %.6f %@", maxErr, maxErr < 0.005 ? "PASS" : "FAIL"))
+        if maxErr >= 0.005 {
+            throw NSError(domain: "SelfTest", code: 5, userInfo: [NSLocalizedDescriptionKey: "Grouped NVFP4 MoE mismatch: \(maxErr)"])
+        }
+    }
+
+    // 1e. Verify v4 4-Warp Split-R DeltaNet vs Original Split4 Reference
+    do {
+        let T = 8
+        var hQkv = [UInt16](repeating: 0, count: T * 8192)
+        var hZ = [UInt16](repeating: 0, count: T * 12288)
+        var hAb = [Float](repeating: 0, count: T * 64)
+        var hALog = [UInt16](repeating: 0, count: 32)
+        var hDt = [UInt16](repeating: 0, count: 32)
+        var hNw = [UInt16](repeating: 0, count: 128)
+        for i in 0..<hQkv.count { hQkv[i] = f32ToBf16(sinf(Float(i) * 0.017) * 0.5) }
+        for i in 0..<hZ.count { hZ[i] = f32ToBf16(cosf(Float(i) * 0.011) * 0.5) }
+        for i in 0..<hAb.count { hAb[i] = sinf(Float(i) * 0.13) * 0.4 }
+        for i in 0..<32 { hALog[i] = f32ToBf16(-0.5 + 0.02 * Float(i)); hDt[i] = f32ToBf16(-0.2 + 0.01 * Float(i)) }
+        for i in 0..<128 { hNw[i] = f32ToBf16(0.9 + 0.002 * Float(i)) }
+
+        func up<U>(_ arr: [U]) throws -> CudaBuffer {
+            let b = try CudaBuffer(bytes: arr.count * MemoryLayout<U>.stride)
+            try arr.withUnsafeBytes { try b.copyFromHost($0.baseAddress!, bytes: $0.count) }
+            return b
+        }
+        let dQkv = try up(hQkv), dZ = try up(hZ), dAb = try up(hAb), dAL = try up(hALog), dDt = try up(hDt), dNw = try up(hNw)
+        let dStRef = try CudaBuffer(bytes: 32 * 128 * 128 * 4); try dStRef.zero(on: stream)
+        let dStNew = try CudaBuffer(bytes: 32 * 128 * 128 * 4); try dStNew.zero(on: stream)
+        let dORaw = try CudaBuffer(bytes: T * 4096 * 4)
+        let dOutRef = try CudaBuffer(bytes: T * 4096 * 2), dOutNew = try CudaBuffer(bytes: T * 4096 * 2)
+
+        try kernels.gatedDeltaNetSplit4(qkv: dQkv.ptr, ab: dAb.ptr, aLog: dAL.ptr, dtBias: dDt.ptr, state: dStRef.ptr, stateSnaps: 0, oRaw: dORaw.ptr, zBase: dZ.ptr, zStride: 12288, zOffset: 8192, normW: dNw.ptr, out: dOutRef.ptr, tLen: T, eps: 1e-6, stream: stream)
+        try kernels.gatedDeltaNetSplit4Fast(qkv: dQkv.ptr, ab: dAb.ptr, aLog: dAL.ptr, dtBias: dDt.ptr, state: dStNew.ptr, readOnlyState: false, oRaw: dORaw.ptr, zBase: dZ.ptr, zStride: 12288, zOffset: 8192, normW: dNw.ptr, out: dOutNew.ptr, tLen: T, eps: 1e-6, stream: stream)
+        try stream.synchronize()
+
+        var outR = [UInt16](repeating: 0, count: T * 4096), outN = [UInt16](repeating: 0, count: T * 4096)
+        var stR = [Float](repeating: 0, count: 32 * 128 * 128), stN = [Float](repeating: 0, count: 32 * 128 * 128)
+        try outR.withUnsafeMutableBytes { try dOutRef.copyToHost($0.baseAddress!, bytes: $0.count) }
+        try outN.withUnsafeMutableBytes { try dOutNew.copyToHost($0.baseAddress!, bytes: $0.count) }
+        try stR.withUnsafeMutableBytes { try dStRef.copyToHost($0.baseAddress!, bytes: $0.count) }
+        try stN.withUnsafeMutableBytes { try dStNew.copyToHost($0.baseAddress!, bytes: $0.count) }
+        var maxOutErr: Float = 0, maxStErr: Float = 0
+        for i in 0..<outR.count { maxOutErr = max(maxOutErr, abs(bf16ToF32(outR[i]) - bf16ToF32(outN[i]))) }
+        for i in 0..<stR.count { maxStErr = max(maxStErr, abs(stR[i] - stN[i])) }
+        print(String(format: "[TEST] gated_deltanet_split4_fast (4-warp, T=8):   out_err=%.6f st_err=%.6f %@", maxOutErr, maxStErr, (maxOutErr < 0.005 && maxStErr < 1e-4) ? "PASS" : "FAIL"))
+        if maxOutErr >= 0.005 || maxStErr >= 1e-4 {
+            throw NSError(domain: "SelfTest", code: 6, userInfo: [NSLocalizedDescriptionKey: "4-warp DeltaNet mismatch"])
+        }
+    }
+
     // 2. Tokenizer + Chat Encoder
     let tTok0 = DispatchTime.now().uptimeNanoseconds
     let tokenizer = try Qwen4Tokenizer(modelDir: cfg.modelDir)
@@ -402,7 +515,7 @@ private func runSelfTest(_ cfg: CLIArgs) throws {
     let ngram = try SSDNGramStore(
         modelDir: cfg.modelDir,
         eosTokenId: Int64(tokenizer.eosTokenId),
-        cacheMiB: cfg.ngramCacheMiB,
+        cacheMiB: cfg.ngramCacheMiB ?? 512,
         directSSD: cfg.directSSD
     )
     let probeTokens: [Int32] = [9707, 11, 1879, 0, 248044, 785, 3914, 374]
@@ -519,8 +632,8 @@ private func runPrompt(_ cfg: CLIArgs) throws {
     print(String(format: "SSD N-Gram: Lookups %llu | Hit Rate %.1f%% | SSD Reads %llu | Avg %.1f µs",
                  ng.totalLookups, ng.hitRatePct, ng.ssdReads, ng.avgLookupMicros))
     if tel.ok {
-        print(String(format: "RTX 5090: %u°C | %.1fW | SM %u MHz | VRAM %.2f / %.2f GiB",
-                     tel.tempC, tel.powerW, tel.smClockMhz, tel.vramUsedGiB, tel.vramTotalGiB))
+        print(String(format: "%@: %u°C | %.1fW | SM %u MHz | VRAM %.2f / %.2f GiB",
+                     engine.device.info.name, tel.tempC, tel.powerW, tel.smClockMhz, tel.vramUsedGiB, tel.vramTotalGiB))
     }
 }
 
@@ -528,7 +641,7 @@ private func runPrompt(_ cfg: CLIArgs) throws {
 
 private func runBench(_ cfg: CLIArgs) throws {
     print("============================================================")
-    print("  Qwen4-35B-A3B-NVFP4 + DFlash2 RTX 5090 Benchmark Suite")
+    print("  Qwen4-35B-A3B-NVFP4 + DFlash2 Blackwell Benchmark Suite")
     print("============================================================")
     let tLoad0 = DispatchTime.now().uptimeNanoseconds
     let engine = try Qwen4Engine(
@@ -625,7 +738,7 @@ private func runBench(_ cfg: CLIArgs) throws {
 
 private func runBenchBatch(_ cfg: CLIArgs) throws {
     print("============================================================")
-    print("  Qwen4-35B-A3B-NVFP4 Multi-Slot GPU Batch Benchmark (RTX 5090)")
+    print("  Qwen4-35B-A3B-NVFP4 Multi-Slot GPU Batch Benchmark")
     print("============================================================")
     let engine = try Qwen4Engine(
         modelDir: cfg.modelDir,
@@ -676,6 +789,171 @@ private func runBenchBatch(_ cfg: CLIArgs) throws {
     }
 }
 
+// MARK: - Hardware Micro-Benchmark (`microbench`, zero model weights required!)
+
+private func runMicrobench() throws {
+    let dev = try CudaDevice(ordinal: 0)
+    let stream = try CudaStream()
+    let cublas = try CublasHandle(stream: stream)
+    let kernels = try BlackwellKernels(device: dev)
+    let info = dev.info
+    print("============================================================")
+    print("  Blackwell Hardware Micro-Benchmark")
+    print("============================================================")
+    print(String(format: "[GPU] %@ | SM %@ (%d SMs) | L2 %.1f MiB | %@ | Bus %d-bit @ %.0f MHz (Peak ~%.1f GB/s)",
+                 info.name, info.computeCapString, info.smCount,
+                 Double(info.l2CacheBytes) / (1024.0 * 1024.0),
+                 info.isUnifiedMemoryBlackwell ? "Unified Memory" : "Discrete VRAM",
+                 info.memBusWidthBits, Double(info.memClockKhz) / 1000.0,
+                 info.theoreticalBandwidthGBs))
+
+    let evA = try CudaEvent()
+    let evB = try CudaEvent()
+    func benchMs(_ iters: Int = 20, _ body: () throws -> Void) throws -> Double {
+        for _ in 0..<4 { try body() }
+        try stream.synchronize()
+        try evA.record(on: stream)
+        for _ in 0..<iters { try body() }
+        try evB.record(on: stream)
+        try stream.synchronize()
+        return Double(try CudaEvent.elapsedMs(from: evA, to: evB)) / Double(iters)
+    }
+
+    // 1. D2D, H2D, D2H Bandwidth (256 MiB / 64 MiB)
+    do {
+        let d2dBytes = 256 * 1024 * 1024
+        let a = try CudaBuffer(bytes: d2dBytes)
+        let b = try CudaBuffer(bytes: d2dBytes)
+        try a.zero(on: stream); try b.zero(on: stream)
+        let ms = try benchMs(15) {
+            try CudaBuffer.copyDeviceToDeviceAsync(dst: b.ptr, src: a.ptr, bytes: d2dBytes, on: stream)
+        }
+        let gbs = (Double(d2dBytes) * 2.0) / (ms * 1e6)
+        print(String(format: "[BW]  D2D 256 MiB: %.2f ms -> %.1f GB/s", ms, gbs))
+
+        let pBytes = 64 * 1024 * 1024
+        let pHost = try PinnedBuffer(bytes: pBytes)
+        memset(pHost.rawPtr, 1, pBytes)
+        let h2dMs = try benchMs(15) { try a.copyFromHostAsync(pHost.rawPtr, bytes: pBytes, on: stream) }
+        let d2hMs = try benchMs(15) { try a.copyToHostAsync(pHost.rawPtr, bytes: pBytes, on: stream) }
+        print(String(format: "[BW]  Pinned 64 MiB: H2D %.2f ms (%.1f GB/s) | D2H %.2f ms (%.1f GB/s)",
+                     h2dMs, Double(pBytes) / (h2dMs * 1e6), d2hMs, Double(pBytes) / (d2hMs * 1e6)))
+    }
+
+    // 2. BF16 Linear Shapes: Skinny vs cuBLAS vs 2Row across T=1, 4, 7, 8
+    print("\n--- BF16 Linear Kernel Comparison (ms | effective Weight GB/s) ---")
+    let maxW = 248_320 * 2048 * 2
+    let dW = try CudaBuffer(bytes: maxW)
+    let dX = try CudaBuffer(bytes: 16 * 8192 * 2)
+    let dY = try CudaBuffer(bytes: 16 * 248_320 * 4)
+    try dW.zero(on: stream); try dX.zero(on: stream); try dY.zero(on: stream)
+
+    let shapes: [(name: String, m: Int, k: Int, f32: Bool)] = [
+        ("GDN inProjQkvZ [12288x2048]", 12288, 2048, false),
+        ("QSA inProjQkvIdx [9856x2048]", 9856, 2048, false),
+        ("OutProj [2048x4096]", 2048, 4096, false),
+        ("DFlash Down [2048x6144]", 2048, 6144, false),
+        ("LM Head [248320x2048] F32", 248320, 2048, true),
+    ]
+    for sh in shapes {
+        let wBytes = Double(sh.m * sh.k * 2)
+        for t in [1, 4, 7, 8] {
+            if sh.m > 65536 && t == 4 { continue }
+            let cublasMs = try benchMs(sh.m > 65536 ? 8 : 20) {
+                try cublas.gemmBF16NT(m: t, n: sh.m, k: sh.k, a: dX.ptr, w: dW.ptr, c: dY.ptr, cIsF32: sh.f32)
+            }
+            let skinnyMs = try benchMs(sh.m > 65536 ? 8 : 20) {
+                try kernels.bf16GemmSkinny(w: dW.ptr, x: dX.ptr, y: dY.ptr, m: sh.m, k: sh.k, t: t, yIsF32: sh.f32, stream: stream)
+            }
+            var extra = ""
+            if t == 1 {
+                let g1Ms = try benchMs(sh.m > 65536 ? 8 : 20) {
+                    if sh.f32 {
+                        try kernels.bf16GemvF32(w: dW.ptr, x: dX.ptr, y: dY.ptr, m: sh.m, k: sh.k, t: 1, stream: stream)
+                    } else {
+                        try kernels.bf16Gemv(w: dW.ptr, x: dX.ptr, y: dY.ptr, m: sh.m, k: sh.k, t: 1, stream: stream)
+                    }
+                }
+                extra = String(format: " | gemv=%.3fms (%.0f GB/s)", g1Ms, wBytes / (g1Ms * 1e6))
+            }
+            print(String(format: "  %-30@ T=%d: cuBLAS=%.3fms (%5.1f GB/s) | skinny=%.3fms (%5.1f GB/s)%@",
+                         sh.name, t,
+                         cublasMs, wBytes / (cublasMs * 1e6),
+                         skinnyMs, wBytes / (skinnyMs * 1e6),
+                         extra))
+        }
+    }
+
+    // 3. Synthetic 1-Layer NVFP4 MoE Benchmark (T=1 vs T=8 distinct vs T=8 realistic 36 unique experts)
+    print("\n--- NVFP4 MoE 1-Layer Benchmark (256 experts, top-8, H=2048, I=512) ---")
+    let dGuFp4 = try CudaBuffer(bytes: 256 * 1024 * 1024)
+    let dGuSc  = try CudaBuffer(bytes: 256 * 1024 * 128)
+    let dGuGs  = try CudaBuffer(bytes: 256 * 2 * 4)
+    let dDnFp4 = try CudaBuffer(bytes: 256 * 2048 * 256)
+    let dDnSc  = try CudaBuffer(bytes: 256 * 2048 * 32)
+    let dDnGs  = try CudaBuffer(bytes: 256 * 4)
+    let dIds   = try CudaBuffer(bytes: 8 * 8 * 4)
+    let dWts   = try CudaBuffer(bytes: 8 * 8 * 4)
+    let dInter = try CudaBuffer(bytes: 8 * 8 * 512 * 2)
+    let dOut   = try CudaBuffer(bytes: 8 * 2048 * 2)
+    let dShOut = try CudaBuffer(bytes: 8 * 2048 * 2)
+    let dShG   = try CudaBuffer(bytes: 8 * 4)
+    try dGuFp4.zero(on: stream); try dGuSc.zero(on: stream); try dGuGs.zero(on: stream)
+    try dDnFp4.zero(on: stream); try dDnSc.zero(on: stream); try dDnGs.zero(on: stream)
+    try dWts.zero(on: stream); try dShOut.zero(on: stream); try dShG.zero(on: stream)
+
+    // Case A: T=1 (8 unique experts = 13.5 MiB)
+    let idsT1: [Int32] = [3, 17, 42, 88, 105, 144, 201, 250]
+    try idsT1.withUnsafeBytes { try dIds.copyFromHost($0.baseAddress!, bytes: $0.count) }
+    let guT1 = try benchMs(30) {
+        try kernels.nvfp4MoeGateUpSilu(x: dX.ptr, expertIds: dIds.ptr, gateUpFp4: dGuFp4.ptr, gateUpScales: dGuSc.ptr, gateUpGscale: dGuGs.ptr, outInter: dInter.ptr, hiddenDim: 2048, interDim: 512, topK: 8, t: 1, stream: stream)
+    }
+    let dnT1 = try benchMs(30) {
+        try kernels.nvfp4MoeDownReduce(inter: dInter.ptr, expertIds: dIds.ptr, expertWeights: dWts.ptr, downFp4: dDnFp4.ptr, downScales: dDnSc.ptr, downGscale: dDnGs.ptr, sharedOut: dShOut.ptr, sharedGate: dShG.ptr, out: dOut.ptr, hiddenDim: 2048, interDim: 512, topK: 8, t: 1, stream: stream)
+    }
+    print(String(format: "  T=1 (8 unique = 13.5 MiB):   gateUp=%.3fms + down=%.3fms = %.3fms (%.1f GB/s) -> 40x=%.2fms",
+                 guT1, dnT1, guT1 + dnT1, 13.5 * 1.048576 / (guT1 + dnT1), (guT1 + dnT1) * 40))
+
+    // Case B: T=8 (64 distinct experts = 108 MiB)
+    let idsT8All = (0..<64).map { Int32(($0 * 3 + 5) % 256) }
+    try idsT8All.withUnsafeBytes { try dIds.copyFromHost($0.baseAddress!, bytes: $0.count) }
+    let guT8All = try benchMs(15) {
+        try kernels.nvfp4MoeGateUpSilu(x: dX.ptr, expertIds: dIds.ptr, gateUpFp4: dGuFp4.ptr, gateUpScales: dGuSc.ptr, gateUpGscale: dGuGs.ptr, outInter: dInter.ptr, hiddenDim: 2048, interDim: 512, topK: 8, t: 8, stream: stream)
+    }
+    let dnT8All = try benchMs(15) {
+        try kernels.nvfp4MoeDownReduce(inter: dInter.ptr, expertIds: dIds.ptr, expertWeights: dWts.ptr, downFp4: dDnFp4.ptr, downScales: dDnSc.ptr, downGscale: dDnGs.ptr, sharedOut: dShOut.ptr, sharedGate: dShG.ptr, out: dOut.ptr, hiddenDim: 2048, interDim: 512, topK: 8, t: 8, stream: stream)
+    }
+    print(String(format: "  T=8 (64 distinct = 108 MiB): gateUp=%.3fms + down=%.3fms = %.3fms (%.1f GB/s) -> 40x=%.2fms",
+                 guT8All, dnT8All, guT8All + dnT8All, 108.0 * 1.048576 / (guT8All + dnT8All), (guT8All + dnT8All) * 40))
+
+    // Case C: T=8 (realistic DFlash2 32 unique experts across 64 slots = 54 MiB unique)
+    let idsT8Dup = (0..<64).map { Int32(($0 % 32) * 7) }
+    try idsT8Dup.withUnsafeBytes { try dIds.copyFromHost($0.baseAddress!, bytes: $0.count) }
+    let guT8Dup = try benchMs(15) {
+        try kernels.nvfp4MoeGateUpSilu(x: dX.ptr, expertIds: dIds.ptr, gateUpFp4: dGuFp4.ptr, gateUpScales: dGuSc.ptr, gateUpGscale: dGuGs.ptr, outInter: dInter.ptr, hiddenDim: 2048, interDim: 512, topK: 8, t: 8, stream: stream)
+    }
+    let dnT8Dup = try benchMs(15) {
+        try kernels.nvfp4MoeDownReduce(inter: dInter.ptr, expertIds: dIds.ptr, expertWeights: dWts.ptr, downFp4: dDnFp4.ptr, downScales: dDnSc.ptr, downGscale: dDnGs.ptr, sharedOut: dShOut.ptr, sharedGate: dShG.ptr, out: dOut.ptr, hiddenDim: 2048, interDim: 512, topK: 8, t: 8, stream: stream)
+    }
+    print(String(format: "  T=8 (32 unique = 54 MiB) ungrouped: gateUp=%.3fms + down=%.3fms = %.3fms -> 40x=%.2fms",
+                 guT8Dup, dnT8Dup, guT8Dup + dnT8Dup, (guT8Dup + dnT8Dup) * 40))
+
+    // Case D: Grouped NVFP4 MoE on the exact same 32 unique experts across 64 slots!
+    let dGE = try CudaBuffer(bytes: 64 * 4)
+    let dGC = try CudaBuffer(bytes: 64 * 4)
+    let dGP = try CudaBuffer(bytes: 64 * 8)
+    let dPart = try CudaBuffer(bytes: 8 * 8 * 2048 * 4)
+    let grpGu = try benchMs(15) {
+        try kernels.moeBuildExpertGroups(expertIds: dIds.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, totalPairs: 64, stream: stream)
+        try kernels.nvfp4MoeGateUpSiluGrouped(x: dX.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, gateUpFp4: dGuFp4.ptr, gateUpScales: dGuSc.ptr, gateUpGscale: dGuGs.ptr, outInter: dInter.ptr, t: 8, stream: stream)
+    }
+    let grpDn = try benchMs(15) {
+        try kernels.nvfp4MoeDownGrouped(inter: dInter.ptr, groupExpert: dGE.ptr, groupCount: dGC.ptr, groupPairs: dGP.ptr, expertWeights: dWts.ptr, downFp4: dDnFp4.ptr, downScales: dDnSc.ptr, downGscale: dDnGs.ptr, partialOut: dPart.ptr, sharedOut: dShOut.ptr, sharedGate: dShG.ptr, out: dOut.ptr, hiddenDim: 2048, t: 8, stream: stream)
+    }
+    print(String(format: "  T=8 (32 unique = 54 MiB) GROUPED:   gateUp=%.3fms + down=%.3fms = %.3fms (%.1f GB/s) -> 40x=%.2fms",
+                 grpGu, grpDn, grpGu + grpDn, 54.0 * 1.048576 / (grpGu + grpDn), (grpGu + grpDn) * 40))
+}
+
 // MARK: - Multi-Protocol API Server (OpenAI Chat + Responses + Anthropic Messages + Batched APIs)
 
 private func runServe(_ cfg: CLIArgs) throws {
@@ -706,16 +984,17 @@ private func runServe(_ cfg: CLIArgs) throws {
 
 private func printHelp() {
     print("""
-    qwen-engine — Native Swift Blackwell RTX 5090 Inference Engine
+    qwen-engine — Native Swift Blackwell Inference Engine (RTX 5090 sm_120a / RTX & DGX Spark GB10 sm_121a)
     Target: RadixArk/Qwen4-35B-A3B-NVFP4 + DFlash2 + Zero-VRAM SSD N-Gram PLE
 
     Commands:
       ui          Launch the Swift-Rune Blackwell Control Center desktop UI (qwen-studio)
-      selftest    Verify RTX 5090 Blackwell kernels, Tiktoken tokenizer, and SSD n-gram reads
+      selftest    Verify Blackwell PTX kernels, Tiktoken tokenizer, and SSD n-gram reads
+      microbench  Benchmark raw GPU memory bandwidth, BF16 linear, and NVFP4 MoE kernels
       run         Generate a response (with optional DFlash2 speculative decoding)
       bench       Benchmark AR vs DFlash2 throughput, acceptance length, and greedy parity
       bench-batch Benchmark multi-slot GPU batched decode (B=1 vs B=4 vs B=8 aggregate tok/s)
-      profile     Profile RTX 5090 kernel stages and CUDA Graph launch overhead
+      profile     Profile Blackwell kernel stages and CUDA Graph launch overhead
       serve       Start OpenAI Chat + Responses + Anthropic Messages + Batched HTTP/SSE server
 
     Common flags:
@@ -778,6 +1057,8 @@ do {
         )
         print(try engine.profileBreakdown(t: 1, verifyMode: false))
         print(try engine.profileBreakdown(t: 8, verifyMode: true))
+    case "microbench":
+        try runMicrobench()
     case "serve":
         try runServe(cfg)
     default:

@@ -83,7 +83,8 @@ public final class Qwen4State: @unchecked Sendable {
     // 30 Gated DeltaNet layers (indexed by linearIdx 0..<30)
     public let gdnStates: [CudaBuffer]        // 30 x [32, 128, 128] F32 (2 MiB each = 60 MiB)
     public let gdnConvStates: [CudaBuffer]    // 30 x [3, 8192] BF16 (48 KiB each = 1.4 MiB)
-    public let gdnStateSnaps: [CudaBuffer]    // 30 x [8, 32, 128, 128] F32 (16 MiB each = 480 MiB!)
+    public let gdnVerifyQkv: [CudaBuffer]     // 30 x [8, 8192] BF16 (128 KiB each = 3.84 MiB — replaces 480 MiB state snaps!)
+    public let gdnVerifyAB: [CudaBuffer]      // 30 x [8, 64] F32 (2 KiB each = 60 KiB)
     public let gdnConvSnaps: [CudaBuffer]     // 30 x [8, 3, 8192] BF16 (11.2 MiB)
 
     // 1 PLE layer (layer 1)
@@ -137,13 +138,18 @@ public final class Qwen4State: @unchecked Sendable {
     public let qsaTopkGroups: CudaBuffer      // [maxBatch, 512] I32
     public let qsaAttnOut: CudaBuffer         // [maxBatch, 4096] BF16
 
-    // CUDA Graph metadata + Single-Kernel Snapshot Commit Pointer Tables
+    // CUDA Graph metadata + Single-Kernel Snapshot & Replay Commit Pointer Tables
     public let stepPosDev: CudaBuffer         // [1] U32
     public let stepPosHost: PinnedBuffer      // [1] U32
-    public let commitDstPtrs: CudaBuffer      // [71] U64
-    public let commitSrcPtrs: CudaBuffer      // [71] U64
-    public let commitByteSizes: CudaBuffer    // [71] U32
-    public let commitBufCount: Int = 71
+    public let commitDstPtrs: CudaBuffer      // [41] U64 (30x gdnConv + 1x pleConv + 10x idxTail)
+    public let commitSrcPtrs: CudaBuffer      // [41] U64
+    public let commitByteSizes: CudaBuffer    // [41] U32
+    public let commitBufCount: Int = 41
+    public let commitGdnStatePtrs: CudaBuffer // [30] U64
+    public let commitGdnQkvPtrs: CudaBuffer   // [30] U64
+    public let commitGdnABPtrs: CudaBuffer    // [30] U64
+    public let commitGdnALogPtrs: CudaBuffer  // [30] U64
+    public let commitGdnDtBiasPtrs: CudaBuffer// [30] U64
 
     // Multi-slot Batched Decode Pointer Tables (max 16 concurrent slots!)
     public let maxBatchSlotsCap: Int = 16
@@ -158,10 +164,14 @@ public final class Qwen4State: @unchecked Sendable {
     public let batchIdxCompPtrsDev: CudaBuffer// [10 * 16] U64
     public let batchPtrsHost: PinnedBuffer    // scratch for async H2D pointer table uploads
 
-    // MoE scratch
+    // MoE scratch (including Grouped NVFP4 deduplication buckets & L2-resident FP32 partial buffer!)
     public let routerLogits: CudaBuffer       // [maxBatch, 256] F32
     public let expertIds: CudaBuffer          // [maxBatch, 8] I32
     public let expertWeights: CudaBuffer      // [maxBatch, 8] F32
+    public let moeGroupExpert: CudaBuffer     // [64] I32
+    public let moeGroupCount: CudaBuffer      // [64] U32
+    public let moeGroupPairs: CudaBuffer      // [64 * 8] U8
+    public let moeDownPartial: CudaBuffer     // [8 * 8, 2048] F32 (512 KiB, L2 resident!)
     public let moeInter: CudaBuffer           // [maxBatch, 8, 512] BF16
     public let sharedGate: CudaBuffer         // [maxBatch, 512] BF16
     public let sharedUp: CudaBuffer           // [maxBatch, 512] BF16
@@ -215,17 +225,20 @@ public final class Qwen4State: @unchecked Sendable {
 
         var gSt: [CudaBuffer] = []
         var gConv: [CudaBuffer] = []
-        var gSn: [CudaBuffer] = []
+        var gVQkv: [CudaBuffer] = []
+        var gVAB: [CudaBuffer] = []
         var gCSn: [CudaBuffer] = []
         for _ in 0..<30 {
             gSt.append(try allocKV(32 * 128 * 128 * 4))
             gConv.append(try allocKV(3 * 8192 * 2))
-            gSn.append(try allocKV(8 * 32 * 128 * 128 * 4))
+            gVQkv.append(try allocKV(8 * 8192 * 2))
+            gVAB.append(try allocKV(8 * 64 * 4))
             gCSn.append(try allocKV(8 * 3 * 8192 * 2))
         }
         self.gdnStates = gSt
         self.gdnConvStates = gConv
-        self.gdnStateSnaps = gSn
+        self.gdnVerifyQkv = gVQkv
+        self.gdnVerifyAB = gVAB
         self.gdnConvSnaps = gCSn
 
         self.pleConvState = try allocKV(9 * 8192 * 2)
@@ -291,9 +304,14 @@ public final class Qwen4State: @unchecked Sendable {
 
         self.stepPosDev = try allocS(4)
         self.stepPosHost = try PinnedBuffer(bytes: 4)
-        self.commitDstPtrs = try allocS(71 * 8)
-        self.commitSrcPtrs = try allocS(71 * 8)
-        self.commitByteSizes = try allocS(71 * 4)
+        self.commitDstPtrs = try allocS(41 * 8)
+        self.commitSrcPtrs = try allocS(41 * 8)
+        self.commitByteSizes = try allocS(41 * 4)
+        self.commitGdnStatePtrs = try allocS(30 * 8)
+        self.commitGdnQkvPtrs = try allocS(30 * 8)
+        self.commitGdnABPtrs = try allocS(30 * 8)
+        self.commitGdnALogPtrs = try allocS(30 * 8)
+        self.commitGdnDtBiasPtrs = try allocS(30 * 8)
 
         self.batchPosDev = try allocS(16 * 4)
         self.batchPosHost = try PinnedBuffer(bytes: 16 * 4)
@@ -309,6 +327,10 @@ public final class Qwen4State: @unchecked Sendable {
         self.routerLogits = try allocS(maxBatch * 256 * 4)
         self.expertIds = try allocS(maxBatch * 8 * 4)
         self.expertWeights = try allocS(maxBatch * 8 * 4)
+        self.moeGroupExpert = try allocS(64 * 4)
+        self.moeGroupCount = try allocS(64 * 4)
+        self.moeGroupPairs = try allocS(64 * 8)
+        self.moeDownPartial = try allocS(8 * 8 * 2048 * 4)
         self.moeInter = try allocS(maxBatch * 8 * 512 * 2)
         self.sharedGate = try allocS(maxBatch * 512 * 2)
         self.sharedUp = try allocS(maxBatch * 512 * 2)
@@ -328,13 +350,19 @@ public final class Qwen4State: @unchecked Sendable {
         self.hostArgmax = try PinnedBuffer(bytes: 16 * 4)
         self.scratchBytes = scBytes
 
-        // Pre-upload 71-entry verify-snapshot commit pointer table once at startup!
+        // Pre-upload 41-entry tiny conv/tail snapshot commit table + 30-layer GDN replay pointers once at startup!
         var dsts: [UInt64] = []
         var srcs: [UInt64] = []
         var lens: [UInt32] = []
-        dsts.reserveCapacity(71); srcs.reserveCapacity(71); lens.reserveCapacity(71)
+        dsts.reserveCapacity(41); srcs.reserveCapacity(41); lens.reserveCapacity(41)
+        var gdnStP: [UInt64] = []
+        var gdnQkvP: [UInt64] = []
+        var gdnAbP: [UInt64] = []
+        gdnStP.reserveCapacity(30); gdnQkvP.reserveCapacity(30); gdnAbP.reserveCapacity(30)
         for i in 0..<30 {
-            dsts.append(gdnStates[i].ptr); srcs.append(gdnStateSnaps[i].ptr); lens.append(UInt32(32 * 128 * 128 * 4))
+            gdnStP.append(gdnStates[i].ptr)
+            gdnQkvP.append(gdnVerifyQkv[i].ptr)
+            gdnAbP.append(gdnVerifyAB[i].ptr)
             dsts.append(gdnConvStates[i].ptr); srcs.append(gdnConvSnaps[i].ptr); lens.append(UInt32(3 * 8192 * 2))
         }
         dsts.append(pleConvState.ptr); srcs.append(pleConvSnaps.ptr); lens.append(UInt32(9 * 8192 * 2))
@@ -344,8 +372,27 @@ public final class Qwen4State: @unchecked Sendable {
         try dsts.withUnsafeBytes { try commitDstPtrs.copyFromHost($0.baseAddress!, bytes: $0.count) }
         try srcs.withUnsafeBytes { try commitSrcPtrs.copyFromHost($0.baseAddress!, bytes: $0.count) }
         try lens.withUnsafeBytes { try commitByteSizes.copyFromHost($0.baseAddress!, bytes: $0.count) }
+        try gdnStP.withUnsafeBytes { try commitGdnStatePtrs.copyFromHost($0.baseAddress!, bytes: $0.count) }
+        try gdnQkvP.withUnsafeBytes { try commitGdnQkvPtrs.copyFromHost($0.baseAddress!, bytes: $0.count) }
+        try gdnAbP.withUnsafeBytes { try commitGdnABPtrs.copyFromHost($0.baseAddress!, bytes: $0.count) }
 
         try reset(on: stream)
+    }
+
+    /// Binds per-layer GDN `aLog` and `dtBias` device pointers once for single-kernel 30-layer verify replay-commit!
+    public func bindDeltaNetReplayWeights(weights: Qwen4Weights) throws {
+        var aLogs: [UInt64] = []
+        var dtBiases: [UInt64] = []
+        aLogs.reserveCapacity(30); dtBiases.reserveCapacity(30)
+        for l in 0..<weights.layers.count {
+            if case let .linear(gdn) = weights.layers[l].mixer {
+                aLogs.append(gdn.aLog.ptr)
+                dtBiases.append(gdn.dtBias.ptr)
+            }
+        }
+        precondition(aLogs.count == 30)
+        try aLogs.withUnsafeBytes { try commitGdnALogPtrs.copyFromHost($0.baseAddress!, bytes: $0.count) }
+        try dtBiases.withUnsafeBytes { try commitGdnDtBiasPtrs.copyFromHost($0.baseAddress!, bytes: $0.count) }
     }
 
     public func reset(on stream: CudaStream) throws {
@@ -357,10 +404,20 @@ public final class Qwen4State: @unchecked Sendable {
         try stream.synchronize()
     }
 
-    /// Commits post-token state snapshot `snapIdx = acceptedCount - 1` (`0..7`) across ALL 71 buffers
-    /// in ONE single 170-SM GPU kernel launch (~0.08 ms instead of 71 separate cuMemcpyDtoDAsync calls)!
+    /// Commits `acceptedCount` (`1..8`) verified tokens:
+    /// 1) Replays exact FP32 Gated DeltaNet recurrence in-place across all 30 layers in ONE kernel (0 snapshot writes during verify!)
+    /// 2) Copies the 41 tiny conv/indexer tail snapshots (`1.57 MiB` total) in ONE kernel!
     public func commitVerifySnapshotsFused(acceptedCount: Int, kernels: BlackwellKernels, stream: CudaStream) throws {
         precondition(acceptedCount >= 1 && acceptedCount <= verifyWidth)
+        try kernels.commitGdnReplayAll30(
+            statePtrs: commitGdnStatePtrs.ptr,
+            qkvPtrs: commitGdnQkvPtrs.ptr,
+            abPtrs: commitGdnABPtrs.ptr,
+            aLogPtrs: commitGdnALogPtrs.ptr,
+            dtBiasPtrs: commitGdnDtBiasPtrs.ptr,
+            committedCount: acceptedCount,
+            stream: stream
+        )
         try kernels.commitVerifySnapsFused(
             dstPtrs: commitDstPtrs.ptr,
             srcBasePtrs: commitSrcPtrs.ptr,
@@ -369,43 +426,5 @@ public final class Qwen4State: @unchecked Sendable {
             snapIdx: acceptedCount - 1,
             stream: stream
         )
-    }
-
-    /// Legacy fallback helper (still kept for compatibility).
-    public func commitVerifySnapshots(acceptedCount: Int, stream: CudaStream) throws {
-        precondition(acceptedCount >= 1 && acceptedCount <= verifyWidth)
-        let sIdx = acceptedCount - 1
-        let gdnBytes = 32 * 128 * 128 * 4
-        let gdnConvBytes = 3 * 8192 * 2
-        for i in 0..<30 {
-            try CudaBuffer.copyDeviceToDeviceAsync(
-                dst: gdnStates[i].ptr,
-                src: gdnStateSnaps[i].offset(sIdx * gdnBytes),
-                bytes: gdnBytes,
-                on: stream
-            )
-            try CudaBuffer.copyDeviceToDeviceAsync(
-                dst: gdnConvStates[i].ptr,
-                src: gdnConvSnaps[i].offset(sIdx * gdnConvBytes),
-                bytes: gdnConvBytes,
-                on: stream
-            )
-        }
-        let pleBytes = 9 * 8192 * 2
-        try CudaBuffer.copyDeviceToDeviceAsync(
-            dst: pleConvState.ptr,
-            src: pleConvSnaps.offset(sIdx * pleBytes),
-            bytes: pleBytes,
-            on: stream
-        )
-        let tailBytes = 4 * 128 * 4
-        for i in 0..<10 {
-            try CudaBuffer.copyDeviceToDeviceAsync(
-                dst: idxTails[i].ptr,
-                src: idxTailSnaps[i].offset(sIdx * tailBytes),
-                bytes: tailBytes,
-                on: stream
-            )
-        }
     }
 }

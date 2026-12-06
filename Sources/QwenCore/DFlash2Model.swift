@@ -74,8 +74,10 @@ public final class DFlash2Model: @unchecked Sendable {
     private let maxCtxBatch = 256
     private let ctxProjected: CudaBuffer         // [256, 2048] BF16
     private let ctxNormed: CudaBuffer            // [256, 2048] BF16
-    private let ctxK: CudaBuffer                 // [256, 256] BF16
-    private let ctxV: CudaBuffer                 // [256, 256] BF16
+    private let ctxKV: CudaBuffer                // [256, 512] BF16 (fused K +0..255, V +256..511!)
+    private let ctxMetaDev: CudaBuffer           // [2] U32: [startPos, 0]
+    private let ctxMetaHost: PinnedBuffer        // [2] U32
+    private var ctxGraphs: [Int: (auxPtr: QwenDevicePtr, graph: CudaGraphExec)] = [:]
 
     // Block=8 draft scratch buffers
     private let blkX: CudaBuffer                 // [8, 2048] BF16
@@ -206,8 +208,9 @@ public final class DFlash2Model: @unchecked Sendable {
         // Scratch allocations
         self.ctxProjected = try CudaBuffer(bytes: maxCtxBatch * Self.hiddenSize * 2)
         self.ctxNormed = try CudaBuffer(bytes: maxCtxBatch * Self.hiddenSize * 2)
-        self.ctxK = try CudaBuffer(bytes: maxCtxBatch * 256 * 2)
-        self.ctxV = try CudaBuffer(bytes: maxCtxBatch * 256 * 2)
+        self.ctxKV = try CudaBuffer(bytes: maxCtxBatch * 512 * 2)
+        self.ctxMetaDev = try CudaBuffer(bytes: 2 * 4)
+        self.ctxMetaHost = try PinnedBuffer(bytes: 2 * 4)
 
         self.blkX = try CudaBuffer(bytes: Self.blockSize * Self.hiddenSize * 2)
         self.blkRes = try CudaBuffer(bytes: Self.blockSize * Self.hiddenSize * 2)
@@ -253,6 +256,51 @@ public final class DFlash2Model: @unchecked Sendable {
         stream: CudaStream
     ) throws {
         if count <= 0 { return }
+        // Fast CUDA-Graphed path for speculative decode commit (1 <= count <= 8, replaces 22 eager launches with 1!)
+        if count <= Self.blockSize {
+            ctxMetaHost.typed(UInt32.self)[0] = UInt32(startPos)
+            try ctxMetaDev.copyFromHostAsync(ctxMetaHost.rawPtr, bytes: 4, on: stream)
+
+            func enqueueCtxChunk() throws {
+                try kernels.linearBF16(
+                    cublas: cublas, w: fc.ptr, x: auxHiddenConcat, y: ctxProjected.ptr,
+                    m: Self.hiddenSize, k: 10240, t: count, stream: stream
+                )
+                try kernels.stdRmsnorm(
+                    x: ctxProjected.ptr, w: hiddenNorm.ptr, out: ctxNormed.ptr,
+                    numGroups: 1, groupSize: Self.hiddenSize, t: count, eps: Self.eps, stream: stream
+                )
+                for l in 0..<Self.numLayers {
+                    let lw = layers[l]
+                    // Fused K+V projection [512, 2048] (contiguous at lw.kProjPtr inside lw.qkvProj!)
+                    try kernels.linearBF16(cublas: cublas, w: lw.kProjPtr, x: ctxNormed.ptr, y: ctxKV.ptr, m: 512, k: Self.hiddenSize, t: count, stream: stream)
+                    try kernels.dflashNormRope128V2(
+                        src: ctxKV.ptr, normW: lw.kNorm.ptr, dst: kRings[l].ptr,
+                        metaPtr: ctxMetaDev.ptr, startPosImm: 0, inStride: 512, inOffset: 0,
+                        numHeads: 2, t: count, ringSize: Self.ringSize,
+                        ropeTheta: Self.ropeTheta, eps: Self.eps, stream: stream
+                    )
+                    try kernels.dflashStoreVRingV2(
+                        vSrc: ctxKV.ptr, vRing: vRings[l].ptr,
+                        metaPtr: ctxMetaDev.ptr, startPosImm: 0, inStride: 512, inOffset: 256,
+                        numKvHeads: 2, t: count, ringSize: Self.ringSize, stream: stream
+                    )
+                }
+            }
+
+            if let cached = ctxGraphs[count], cached.auxPtr == auxHiddenConcat {
+                try cached.graph.launch(on: stream)
+            } else {
+                try enqueueCtxChunk()
+                try stream.synchronize()
+                if let g = try? CudaGraphExec.capture(on: stream, enqueueCtxChunk) {
+                    ctxGraphs[count] = (auxHiddenConcat, g)
+                }
+            }
+            materializedCtxLen = startPos + count
+            return
+        }
+
         var done = 0
         while done < count {
             let chunk = min(maxCtxBatch, count - done)
@@ -269,16 +317,17 @@ public final class DFlash2Model: @unchecked Sendable {
 
             for l in 0..<Self.numLayers {
                 let lw = layers[l]
-                try kernels.linearBF16(cublas: cublas, w: lw.kProjPtr, x: ctxNormed.ptr, y: ctxK.ptr, m: 256, k: Self.hiddenSize, t: chunk, stream: stream)
-                try kernels.linearBF16(cublas: cublas, w: lw.vProjPtr, x: ctxNormed.ptr, y: ctxV.ptr, m: 256, k: Self.hiddenSize, t: chunk, stream: stream)
-                try kernels.dflashNormRope128(
-                    src: ctxK.ptr, normW: lw.kNorm.ptr, dst: kRings[l].ptr,
-                    numHeads: 2, startPos: startPos + done, t: chunk, ringSize: Self.ringSize,
+                try kernels.linearBF16(cublas: cublas, w: lw.kProjPtr, x: ctxNormed.ptr, y: ctxKV.ptr, m: 512, k: Self.hiddenSize, t: chunk, stream: stream)
+                try kernels.dflashNormRope128V2(
+                    src: ctxKV.ptr, normW: lw.kNorm.ptr, dst: kRings[l].ptr,
+                    metaPtr: 0, startPosImm: startPos + done, inStride: 512, inOffset: 0,
+                    numHeads: 2, t: chunk, ringSize: Self.ringSize,
                     ropeTheta: Self.ropeTheta, eps: Self.eps, stream: stream
                 )
-                try kernels.dflashStoreVRing(
-                    vSrc: ctxV.ptr, vRing: vRings[l].ptr,
-                    numKvHeads: 2, startPos: startPos + done, t: chunk, ringSize: Self.ringSize, stream: stream
+                try kernels.dflashStoreVRingV2(
+                    vSrc: ctxKV.ptr, vRing: vRings[l].ptr,
+                    metaPtr: 0, startPosImm: startPos + done, inStride: 512, inOffset: 256,
+                    numKvHeads: 2, t: chunk, ringSize: Self.ringSize, stream: stream
                 )
             }
             done += chunk

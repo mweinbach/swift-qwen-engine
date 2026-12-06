@@ -2207,10 +2207,10 @@ public final class OpenAIServer: @unchecked Sendable {
             # HELP qwen_uptime_seconds Server uptime in seconds
             # TYPE qwen_uptime_seconds gauge
             qwen_uptime_seconds \(String(format: "%.2f", uptimeSec))
-            # HELP qwen_gpu_temp_celsius RTX 5090 temperature in Celsius
+            # HELP qwen_gpu_temp_celsius Blackwell GPU temperature in Celsius
             # TYPE qwen_gpu_temp_celsius gauge
             qwen_gpu_temp_celsius \(tel.tempC)
-            # HELP qwen_gpu_power_watts RTX 5090 board power draw in Watts
+            # HELP qwen_gpu_power_watts Blackwell GPU board power draw in Watts
             # TYPE qwen_gpu_power_watts gauge
             qwen_gpu_power_watts \(String(format: "%.1f", tel.powerW))
             # HELP qwen_gpu_vram_used_gib VRAM used in GiB

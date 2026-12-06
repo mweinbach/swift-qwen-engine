@@ -167,7 +167,7 @@ public final class Qwen4Engine: @unchecked Sendable {
     internal var batchForwardGraphs: [BatchGraphKey: CudaGraphExec] = [:]
     internal var slotPool: [SequenceSlotState] = []
     public let maxBatchSlots: Int = 8
-    public let prefixCache = PrefixStateCache(maxEntries: 6)
+    public let prefixCache: PrefixStateCache
     public var enablePrefixCache: Bool = true
 
     public func clearPrefixCache() {
@@ -207,31 +207,48 @@ public final class Qwen4Engine: @unchecked Sendable {
         modelDir: String,
         dflashDir: String? = nil,
         maxSeqLen: Int = 32_768,
-        ngramCacheMiB: Int = 512,
+        ngramCacheMiB: Int? = nil,
         directSSD: Bool = false,
         maxResidentExpertLayers: Int? = nil,
         reserveVramGiB: Double = 2.0,
         onProgress: ((Double, String) -> Void)? = nil
     ) throws {
-        onProgress?(0.0, "Initializing RTX 5090 CUDA driver & Blackwell kernels...")
+        onProgress?(0.0, "Initializing Blackwell CUDA driver & kernels...")
         self.device = try CudaDevice(ordinal: 0)
         self.stream = try CudaStream()
         self.cublas = try CublasHandle(stream: stream)
         self.kernels = try BlackwellKernels(device: device)
 
+        // Auto-scale zero-VRAM unified-memory / DDR5 budgets on large-memory Blackwell systems (e.g. RTX/DGX Spark)
+        let totalGiB = Double(device.info.totalVramBytes) / (1024.0 * 1024.0 * 1024.0)
+        let prefixEntries = totalGiB >= 96.0 ? 32 : (totalGiB >= 48.0 ? 16 : 6)
+        let maxPrefixToks = totalGiB >= 48.0 ? min(maxSeqLen, 16_384) : min(maxSeqLen, 8_192)
+        self.prefixCache = PrefixStateCache(maxEntries: prefixEntries, minPrefixTokens: 16, maxPrefixTokens: maxPrefixToks)
+
+        let effectiveNgramMiB: Int
+        if let explicit = ngramCacheMiB, explicit > 0 {
+            effectiveNgramMiB = explicit
+        } else if device.info.isUnifiedMemoryBlackwell && totalGiB >= 96.0 {
+            effectiveNgramMiB = 4096
+        } else if device.info.isUnifiedMemoryBlackwell && totalGiB >= 48.0 {
+            effectiveNgramMiB = 2048
+        } else {
+            effectiveNgramMiB = 512
+        }
+
         onProgress?(0.02, "Loading Qwen4 Tiktoken vocabulary (248,320 tokens)...")
         self.tokenizer = try Qwen4Tokenizer(modelDir: modelDir)
 
-        onProgress?(0.04, "Indexing 19.07 GiB SSD N-gram table (128 FP8 shards, 0 VRAM)...")
+        onProgress?(0.04, "Indexing 19.07 GiB SSD N-gram table (128 FP8 shards, 0 VRAM, \(effectiveNgramMiB) MiB RAM cache)...")
         self.ngram = try SSDNGramStore(
             modelDir: modelDir,
             eosTokenId: Int64(tokenizer.eosTokenId),
-            cacheMiB: ngramCacheMiB,
+            cacheMiB: effectiveNgramMiB,
             directSSD: directSSD
         )
 
         let hasDFlash = dflashDir.map { FileManager.default.fileExists(atPath: ($0 as NSString).appendingPathComponent("model.safetensors")) } ?? false
-        let estKvGiB = Double(maxSeqLen) / 32768.0 * 0.65 + 0.56 + 0.25
+        let estKvGiB = Double(maxSeqLen) / 32768.0 * 0.65 + 0.12 + 0.25
         let estExtraGiB = estKvGiB + (hasDFlash ? 0.78 : 0.0)
 
         self.weights = try Qwen4Weights(
@@ -252,6 +269,7 @@ public final class Qwen4Engine: @unchecked Sendable {
 
         onProgress?(0.98, "Allocating hybrid KV / DeltaNet / DFlash2 verify cache...")
         self.state = try Qwen4State(maxSeqLen: maxSeqLen, maxBatch: 256, stream: stream)
+        try self.state.bindDeltaNetReplayWeights(weights: self.weights)
 
         let gib = 1024.0 * 1024.0 * 1024.0
         var vb = VramBreakdown()
@@ -360,23 +378,25 @@ public final class Qwen4Engine: @unchecked Sendable {
         switch lw.mixer {
         case let .linear(gdn):
             let li = state.linearIndexForLayer[l]
+            let abDst = verifyMode ? state.gdnVerifyAB[li].ptr : state.gdnAB.ptr
+            let qkvConvDst = verifyMode ? state.gdnVerifyQkv[li].ptr : state.gdnQkvConv.ptr
             try kernels.linearBF16(cublas: cublas, w: gdn.inProjQkvZ.ptr, x: state.mixedIn.ptr, y: state.gdnQkvZ.ptr, m: 12_288, k: cfg.hiddenSize, t: t, stream: stream)
-            try kernels.linearBF16(cublas: cublas, w: gdn.inProjAB.ptr, x: state.mixedIn.ptr, y: state.gdnAB.ptr, m: 64, k: cfg.hiddenSize, t: t, yIsF32: true, stream: stream)
+            try kernels.linearBF16(cublas: cublas, w: gdn.inProjAB.ptr, x: state.mixedIn.ptr, y: abDst, m: 64, k: cfg.hiddenSize, t: t, yIsF32: true, stream: stream)
 
             try kernels.causalConv1dSiluStrided(
                 x: state.gdnQkvZ.ptr,
                 convState: state.gdnConvStates[li].ptr,
                 convSnaps: verifyMode ? state.gdnConvSnaps[li].ptr : 0,
                 weight: gdn.conv1d.ptr,
-                out: state.gdnQkvConv.ptr,
+                out: qkvConvDst,
                 cDim: 8192, inStride: 12_288, tLen: t, kernelSize: 4, dilation: 1,
                 stream: stream
             )
-            try kernels.gatedDeltaNetSplit4(
-                qkv: state.gdnQkvConv.ptr, ab: state.gdnAB.ptr,
+            try kernels.gatedDeltaNetSplit4Fast(
+                qkv: qkvConvDst, ab: abDst,
                 aLog: gdn.aLog.ptr, dtBias: gdn.dtBias.ptr,
                 state: state.gdnStates[li].ptr,
-                stateSnaps: verifyMode ? state.gdnStateSnaps[li].ptr : 0,
+                readOnlyState: verifyMode,
                 oRaw: state.gdnORaw.ptr,
                 zBase: state.gdnQkvZ.ptr, zStride: 12_288, zOffset: 8192,
                 normW: gdn.norm.ptr, out: state.gdnCoreOut.ptr,
@@ -509,21 +529,49 @@ public final class Qwen4Engine: @unchecked Sendable {
             dnFp4Ptr = stage.downFp4.ptr; dnScPtr = stage.downScales.ptr; dnGsPtr = dnGs.ptr
         }
 
-        try kernels.nvfp4MoeGateUpSilu(
-            x: state.mixedIn.ptr, expertIds: state.expertIds.ptr,
-            gateUpFp4: guFp4Ptr, gateUpScales: guScPtr, gateUpGscale: guGsPtr,
-            outInter: state.moeInter.ptr,
-            hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t,
-            stream: stream
-        )
-        try kernels.nvfp4MoeDownReduce(
-            inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr,
-            downFp4: dnFp4Ptr, downScales: dnScPtr, downGscale: dnGsPtr,
-            sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr,
-            out: state.moeOut.ptr,
-            hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t,
-            stream: stream
-        )
+        if t >= 2 && t <= 8 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
+            try kernels.moeBuildExpertGroups(
+                expertIds: state.expertIds.ptr,
+                groupExpert: state.moeGroupExpert.ptr,
+                groupCount: state.moeGroupCount.ptr,
+                groupPairs: state.moeGroupPairs.ptr,
+                totalPairs: t * 8,
+                stream: stream
+            )
+            try kernels.nvfp4MoeGateUpSiluGrouped(
+                x: state.mixedIn.ptr,
+                groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr,
+                gateUpFp4: guFp4Ptr, gateUpScales: guScPtr, gateUpGscale: guGsPtr,
+                outInter: state.moeInter.ptr,
+                t: t, stream: stream
+            )
+            try kernels.nvfp4MoeDownGrouped(
+                inter: state.moeInter.ptr,
+                groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr,
+                expertWeights: state.expertWeights.ptr,
+                downFp4: dnFp4Ptr, downScales: dnScPtr, downGscale: dnGsPtr,
+                partialOut: state.moeDownPartial.ptr,
+                sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr,
+                out: state.moeOut.ptr,
+                hiddenDim: cfg.hiddenSize, t: t, stream: stream
+            )
+        } else {
+            try kernels.nvfp4MoeGateUpSilu(
+                x: state.mixedIn.ptr, expertIds: state.expertIds.ptr,
+                gateUpFp4: guFp4Ptr, gateUpScales: guScPtr, gateUpGscale: guGsPtr,
+                outInter: state.moeInter.ptr,
+                hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t,
+                stream: stream
+            )
+            try kernels.nvfp4MoeDownReduce(
+                inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr,
+                downFp4: dnFp4Ptr, downScales: dnScPtr, downGscale: dnGsPtr,
+                sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr,
+                out: state.moeOut.ptr,
+                hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t,
+                stream: stream
+            )
+        }
 
         // 2g. Fused MLP HC Residual Injection (+ Next Layer Attn / Final HC RMSNorm for l >= 1!)
         let isFinalHcTap = captureAux && tapMode == .finalHcMixed && (l == 19 || l == 23 || l == 27 || l == 31 || l == 35)
@@ -1094,6 +1142,15 @@ public final class Qwen4Engine: @unchecked Sendable {
         func timeGPU(_ body: () throws -> Void) throws -> Double {
             try body() // 1 warmup
             try stream.synchronize()
+            if let g = try? CudaGraphExec.capture(on: stream, {
+                for _ in 0..<8 { try body() }
+            }) {
+                try evA.record(on: stream)
+                try g.launch(on: stream)
+                try evB.record(on: stream)
+                try stream.synchronize()
+                return Double(try CudaEvent.elapsedMs(from: evA, to: evB)) / 8.0
+            }
             try evA.record(on: stream)
             for _ in 0..<8 { try body() }
             try evB.record(on: stream)
@@ -1119,8 +1176,10 @@ public final class Qwen4Engine: @unchecked Sendable {
                 try kernels.linearBF16(cublas: cublas, w: gdn.outProj.ptr, x: state.gdnCoreOut.ptr, y: state.mixerOut.ptr, m: cfg.hiddenSize, k: 4096, t: t, stream: stream)
             }
             gdnCoreMs = try timeGPU {
-                try kernels.causalConv1dSiluStrided(x: state.gdnQkvZ.ptr, convState: state.gdnConvStates[0].ptr, convSnaps: verifyMode ? state.gdnConvSnaps[0].ptr : 0, weight: gdn.conv1d.ptr, out: state.gdnQkvConv.ptr, cDim: 8192, inStride: 12_288, tLen: t, kernelSize: 4, dilation: 1, stream: stream)
-                try kernels.gatedDeltaNetSplit4(qkv: state.gdnQkvConv.ptr, ab: state.gdnAB.ptr, aLog: gdn.aLog.ptr, dtBias: gdn.dtBias.ptr, state: state.gdnStates[0].ptr, stateSnaps: verifyMode ? state.gdnStateSnaps[0].ptr : 0, oRaw: state.gdnORaw.ptr, zBase: state.gdnQkvZ.ptr, zStride: 12_288, zOffset: 8192, normW: gdn.norm.ptr, out: state.gdnCoreOut.ptr, tLen: t, eps: cfg.rmsNormEps, stream: stream)
+                let abDst = verifyMode ? state.gdnVerifyAB[0].ptr : state.gdnAB.ptr
+                let qkvDst = verifyMode ? state.gdnVerifyQkv[0].ptr : state.gdnQkvConv.ptr
+                try kernels.causalConv1dSiluStrided(x: state.gdnQkvZ.ptr, convState: state.gdnConvStates[0].ptr, convSnaps: verifyMode ? state.gdnConvSnaps[0].ptr : 0, weight: gdn.conv1d.ptr, out: qkvDst, cDim: 8192, inStride: 12_288, tLen: t, kernelSize: 4, dilation: 1, stream: stream)
+                try kernels.gatedDeltaNetSplit4Fast(qkv: qkvDst, ab: abDst, aLog: gdn.aLog.ptr, dtBias: gdn.dtBias.ptr, state: state.gdnStates[0].ptr, readOnlyState: verifyMode, oRaw: state.gdnORaw.ptr, zBase: state.gdnQkvZ.ptr, zStride: 12_288, zOffset: 8192, normW: gdn.norm.ptr, out: state.gdnCoreOut.ptr, tLen: t, eps: cfg.rmsNormEps, stream: stream)
             }
         } else { gdnLinMs = 0; gdnCoreMs = 0 }
 
@@ -1145,8 +1204,14 @@ public final class Qwen4Engine: @unchecked Sendable {
         var moeNvfp4Ms = 0.0
         if case let .vram(guFp4, guSc, guGs, dnFp4, dnSc, dnGs) = moe.experts {
             moeNvfp4Ms = try timeGPU {
-                try kernels.nvfp4MoeGateUpSilu(x: state.mixedIn.ptr, expertIds: state.expertIds.ptr, gateUpFp4: guFp4.ptr, gateUpScales: guSc.ptr, gateUpGscale: guGs.ptr, outInter: state.moeInter.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, stream: stream)
-                try kernels.nvfp4MoeDownReduce(inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr, downFp4: dnFp4.ptr, downScales: dnSc.ptr, downGscale: dnGs.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, stream: stream)
+                if t >= 2 && t <= 8 {
+                    try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: t * 8, stream: stream)
+                    try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: guFp4.ptr, gateUpScales: guSc.ptr, gateUpGscale: guGs.ptr, outInter: state.moeInter.ptr, t: t, stream: stream)
+                    try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: dnFp4.ptr, downScales: dnSc.ptr, downGscale: dnGs.ptr, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: t, stream: stream)
+                } else {
+                    try kernels.nvfp4MoeGateUpSilu(x: state.mixedIn.ptr, expertIds: state.expertIds.ptr, gateUpFp4: guFp4.ptr, gateUpScales: guSc.ptr, gateUpGscale: guGs.ptr, outInter: state.moeInter.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, stream: stream)
+                    try kernels.nvfp4MoeDownReduce(inter: state.moeInter.ptr, expertIds: state.expertIds.ptr, expertWeights: state.expertWeights.ptr, downFp4: dnFp4.ptr, downScales: dnSc.ptr, downGscale: dnGs.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, interDim: cfg.moeIntermediateSize, topK: cfg.numExpertsPerTok, t: t, stream: stream)
+                }
             }
         }
         let lmHeadMs = try timeGPU {

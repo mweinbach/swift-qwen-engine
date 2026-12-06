@@ -75,7 +75,19 @@ public final class BlackwellKernels: @unchecked Sendable {
     public let fnBf16GemmSkinny: QwenFunction
     public let fnBf16GemmSkinnyF32: QwenFunction
 
+    // v4 GB10 / RTX Spark N1X Bandwidth-Optimal Kernels
+    public let isUnifiedMemoryBlackwell: Bool
+    public let fnMoeBuildExpertGroups: QwenFunction
+    public let fnNvfp4MoeGateUpSiluGrouped: QwenFunction
+    public let fnNvfp4MoeDownGrouped: QwenFunction
+    public let fnMoeSumSlotsShared: QwenFunction
+    public let fnGatedDeltaNetSplit4Fast: QwenFunction
+    public let fnCommitGdnReplayAll30: QwenFunction
+    public let fnGatedDeltaNetBatchedFast: QwenFunction
+    public let fnDflashStoreVRingV2: QwenFunction
+
     public init(device: CudaDevice, kernelSourcePath: String? = nil) throws {
+        self.isUnifiedMemoryBlackwell = device.info.isUnifiedMemoryBlackwell
         let archCandidates: [String]
         if device.info.computeMajor == 12 && device.info.computeMinor == 1 {
             // NVIDIA GB10 Blackwell (DGX / RTX Spark): prefer sm_121a, fall back to sm_120a if older NVRTC
@@ -187,6 +199,15 @@ public final class BlackwellKernels: @unchecked Sendable {
         self.fnHcInjectAddRmsnorm = try getFn("hc_inject_add_rmsnorm_bf16")
         self.fnBf16GemmSkinny = try getFn("bf16_gemm_skinny_bf16")
         self.fnBf16GemmSkinnyF32 = try getFn("bf16_gemm_skinny_f32")
+
+        self.fnMoeBuildExpertGroups = try getFn("moe_build_expert_groups")
+        self.fnNvfp4MoeGateUpSiluGrouped = try getFn("nvfp4_moe_gate_up_silu_grouped")
+        self.fnNvfp4MoeDownGrouped = try getFn("nvfp4_moe_down_grouped")
+        self.fnMoeSumSlotsShared = try getFn("moe_sum_slots_shared")
+        self.fnGatedDeltaNetSplit4Fast = try getFn("gated_deltanet_split4_fast")
+        self.fnCommitGdnReplayAll30 = try getFn("commit_gdn_replay_all30")
+        self.fnGatedDeltaNetBatchedFast = try getFn("gated_deltanet_batched_fast")
+        self.fnDflashStoreVRingV2 = try getFn("dflash_store_v_ring_v2")
     }
 
     deinit {
@@ -328,7 +349,8 @@ public final class BlackwellKernels: @unchecked Sendable {
         scale: Float = 1.0,
         stream: CudaStream
     ) throws {
-        if t >= 1 && t <= 8 && m >= 128 && m < 65_536 && (k & 511) == 0 {
+        let allowSkinnyLargeM = isUnifiedMemoryBlackwell || m < 65_536
+        if t >= 1 && t <= 8 && m >= 128 && allowSkinnyLargeM && (k & 511) == 0 {
             try bf16GemmSkinny(w: w, x: x, y: y, m: m, k: k, t: t, yIsF32: yIsF32, scale: scale, stream: stream)
         } else if t == 1 {
             if m >= 65_536 && (k & 255) == 0 {
@@ -959,7 +981,7 @@ public final class BlackwellKernels: @unchecked Sendable {
             withUnsafeMutablePointer(to: &inv) { UnsafeMutableRawPointer($0) },
         ]
         let rows = lowrank + (hasInject ? 4 : 0)
-        try launch(fnHcMixDownSiluInject, grid: (UInt32(rows), UInt32((t + 7) / 8), 1), block: (256, 1, 1), stream: stream, params: &params)
+        try launch(fnHcMixDownSiluInject, grid: (UInt32((rows + 1) / 2), UInt32((t + 7) / 8), 1), block: (128, 1, 1), stream: stream, params: &params)
     }
 
     public func hcMixUpReduce(
@@ -1297,7 +1319,7 @@ public final class BlackwellKernels: @unchecked Sendable {
             withUnsafeMutablePointer(to: &spP) { UnsafeMutableRawPointer($0) },
             withUnsafeMutablePointer(to: &orP) { UnsafeMutableRawPointer($0) },
         ]
-        try launch(fnGatedDeltaNetBatched, grid: (32, 4, UInt32(b)), block: (32, 1, 1), stream: stream, params: &p1)
+        try launch(fnGatedDeltaNetBatchedFast, grid: (32, 4, UInt32(b)), block: (32, 4, 1), stream: stream, params: &p1)
 
         var zP = zBase; var nwP = normW; var oP = out
         var zsU = UInt32(zStride); var zoU = UInt32(zOffset); var ep = eps
@@ -1412,5 +1434,167 @@ public final class BlackwellKernels: @unchecked Sendable {
             withUnsafeMutablePointer(to: &ep) { UnsafeMutableRawPointer($0) },
         ]
         try launch(fnHcInjectAddRmsnorm, grid: (UInt32(hcCount), UInt32(t), 1), block: (256, 1, 1), stream: stream, params: &params)
+    }
+
+    // ---- v4 GB10 / RTX Spark N1X Bandwidth-Optimal Launchers ----
+
+    public func moeBuildExpertGroups(
+        expertIds: QwenDevicePtr,
+        groupExpert: QwenDevicePtr,
+        groupCount: QwenDevicePtr,
+        groupPairs: QwenDevicePtr,
+        totalPairs: Int,
+        stream: CudaStream
+    ) throws {
+        var idsP = expertIds; var geP = groupExpert; var gcP = groupCount; var gpP = groupPairs
+        var tpU = UInt32(totalPairs)
+        var params: [UnsafeMutableRawPointer?] = [
+            withUnsafeMutablePointer(to: &idsP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &geP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &gcP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &gpP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &tpU) { UnsafeMutableRawPointer($0) },
+        ]
+        try launch(fnMoeBuildExpertGroups, grid: (1, 1, 1), block: (64, 1, 1), stream: stream, params: &params)
+    }
+
+    public func nvfp4MoeGateUpSiluGrouped(
+        x: QwenDevicePtr,
+        groupExpert: QwenDevicePtr, groupCount: QwenDevicePtr, groupPairs: QwenDevicePtr,
+        gateUpFp4: QwenDevicePtr, gateUpScales: QwenDevicePtr, gateUpGscale: QwenDevicePtr,
+        outInter: QwenDevicePtr,
+        t: Int, stream: CudaStream
+    ) throws {
+        var xP = x; var geP = groupExpert; var gcP = groupCount; var gpP = groupPairs
+        var fp4P = gateUpFp4; var scP = gateUpScales; var gsP = gateUpGscale; var outP = outInter
+        var params: [UnsafeMutableRawPointer?] = [
+            withUnsafeMutablePointer(to: &xP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &geP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &gcP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &gpP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &fp4P) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &scP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &gsP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &outP) { UnsafeMutableRawPointer($0) },
+        ]
+        try launch(fnNvfp4MoeGateUpSiluGrouped, grid: (64, UInt32(t * 8), 1), block: (256, 1, 1), stream: stream, params: &params)
+    }
+
+    public func nvfp4MoeDownGrouped(
+        inter: QwenDevicePtr,
+        groupExpert: QwenDevicePtr, groupCount: QwenDevicePtr, groupPairs: QwenDevicePtr,
+        expertWeights: QwenDevicePtr,
+        downFp4: QwenDevicePtr, downScales: QwenDevicePtr, downGscale: QwenDevicePtr,
+        partialOut: QwenDevicePtr,
+        sharedOut: QwenDevicePtr, sharedGate: QwenDevicePtr,
+        out: QwenDevicePtr,
+        hiddenDim: Int, t: Int, stream: CudaStream
+    ) throws {
+        var inP = inter; var geP = groupExpert; var gcP = groupCount; var gpP = groupPairs
+        var ewP = expertWeights; var fp4P = downFp4; var scP = downScales; var gsP = downGscale
+        var poP = partialOut; var hU = UInt32(hiddenDim)
+        var p1: [UnsafeMutableRawPointer?] = [
+            withUnsafeMutablePointer(to: &inP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &geP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &gcP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &gpP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &ewP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &fp4P) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &scP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &gsP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &poP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &hU) { UnsafeMutableRawPointer($0) },
+        ]
+        try launch(fnNvfp4MoeDownGrouped, grid: (UInt32((hiddenDim + 15) / 16), UInt32(t * 8), 1), block: (256, 1, 1), stream: stream, params: &p1)
+
+        var shP = sharedOut; var sgP = sharedGate; var outP = out
+        var p2: [UnsafeMutableRawPointer?] = [
+            withUnsafeMutablePointer(to: &poP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &shP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &sgP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &outP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &hU) { UnsafeMutableRawPointer($0) },
+        ]
+        try launch(fnMoeSumSlotsShared, grid: (UInt32((hiddenDim + 255) / 256), UInt32(t), 1), block: (256, 1, 1), stream: stream, params: &p2)
+    }
+
+    public func gatedDeltaNetSplit4Fast(
+        qkv: QwenDevicePtr, ab: QwenDevicePtr,
+        aLog: QwenDevicePtr, dtBias: QwenDevicePtr,
+        state: QwenDevicePtr, readOnlyState: Bool,
+        oRaw: QwenDevicePtr,
+        zBase: QwenDevicePtr, zStride: Int, zOffset: Int,
+        normW: QwenDevicePtr, out: QwenDevicePtr,
+        tLen: Int, eps: Float, stream: CudaStream
+    ) throws {
+        var qkvP = qkv; var abP = ab; var alP = aLog; var dtP = dtBias
+        var stP = state; var orP = oRaw; var tU = UInt32(tLen); var roU: UInt32 = readOnlyState ? 1 : 0
+        var p1: [UnsafeMutableRawPointer?] = [
+            withUnsafeMutablePointer(to: &qkvP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &abP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &alP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &dtP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &stP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &orP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &tU) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &roU) { UnsafeMutableRawPointer($0) },
+        ]
+        try launch(fnGatedDeltaNetSplit4Fast, grid: (32, 4, 1), block: (32, 4, 1), stream: stream, params: &p1)
+
+        var zP = zBase; var nwP = normW; var oP = out
+        var zsU = UInt32(zStride); var zoU = UInt32(zOffset); var ep = eps
+        var p2: [UnsafeMutableRawPointer?] = [
+            withUnsafeMutablePointer(to: &orP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &zP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &nwP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &oP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &zsU) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &zoU) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &ep) { UnsafeMutableRawPointer($0) },
+        ]
+        try launch(fnGdnGatedRmsnormStrided, grid: (32, UInt32(tLen), 1), block: (128, 1, 1), stream: stream, params: &p2)
+    }
+
+    public func commitGdnReplayAll30(
+        statePtrs: QwenDevicePtr,
+        qkvPtrs: QwenDevicePtr,
+        abPtrs: QwenDevicePtr,
+        aLogPtrs: QwenDevicePtr,
+        dtBiasPtrs: QwenDevicePtr,
+        committedCount: Int,
+        stream: CudaStream
+    ) throws {
+        var stP = statePtrs; var qkvP = qkvPtrs; var abP = abPtrs; var alP = aLogPtrs; var dtP = dtBiasPtrs
+        var ccU = UInt32(committedCount)
+        var params: [UnsafeMutableRawPointer?] = [
+            withUnsafeMutablePointer(to: &stP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &qkvP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &abP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &alP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &dtP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &ccU) { UnsafeMutableRawPointer($0) },
+        ]
+        try launch(fnCommitGdnReplayAll30, grid: (32, 4, 30), block: (32, 4, 1), stream: stream, params: &params)
+    }
+
+    public func dflashStoreVRingV2(
+        vSrc: QwenDevicePtr, vRing: QwenDevicePtr,
+        metaPtr: QwenDevicePtr, startPosImm: Int, inStride: Int, inOffset: Int,
+        numKvHeads: Int, t: Int, ringSize: Int, stream: CudaStream
+    ) throws {
+        var sP = vSrc; var rP = vRing; var mP = metaPtr
+        var spU = UInt32(startPosImm); var stU = UInt32(inStride); var ofU = UInt32(inOffset)
+        var nhU = UInt32(numKvHeads); var rsU = UInt32(ringSize)
+        var params: [UnsafeMutableRawPointer?] = [
+            withUnsafeMutablePointer(to: &sP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &rP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &mP) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &spU) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &stU) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &ofU) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &nhU) { UnsafeMutableRawPointer($0) },
+            withUnsafeMutablePointer(to: &rsU) { UnsafeMutableRawPointer($0) },
+        ]
+        try launch(fnDflashStoreVRingV2, grid: (nhU, UInt32(t), 1), block: (128, 1, 1), stream: stream, params: &params)
     }
 }
