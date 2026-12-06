@@ -980,7 +980,7 @@ public final class Qwen4Engine: @unchecked Sendable {
             return (fullReasoning, fullAnswer, metrics)
         }
 
-        var shortVerifications = 0, ungroupedVerifications = 0
+        var shortVerifications = 0, ungroupedVerifications = 0, verifiedPositions = 0
         // ---- 2. Decode Loop ----
         if useDF, let df = dflash {
             // === DFlash2 Parallel Block-Diffusion Speculative Decode (width 8 = 1 anchor + 7 proposals) ===
@@ -1011,6 +1011,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                 // four. Use the shorter prefix when the expected gain is small.
                 let preferred = adaptive && draft.expectedTailGain < threshold ? 4 : DFlash2Model.blockSize
                 let width = min(preferred, remaining)
+                verifiedPositions += width
                 if width == 4 { shortVerifications += 1 }
                 if width == 1 { ungroupedVerifications += 1 }
                 let verifyBlock = [currentToken] + draft.draftTokens.prefix(width - 1)
@@ -1162,6 +1163,8 @@ public final class Qwen4Engine: @unchecked Sendable {
         metrics.decodeWork = DecodeWork(steps: steps, sequences: steps, expertReads: reads,
                                         outputTokens: max(0, metrics.generatedTokens - 1), speculative: useDF)
         metrics.decodeWork.shortVerifications = shortVerifications
+        metrics.decodeWork.verifiedPositions = verifiedPositions
+        metrics.decodeWork.acceptedProposals = metrics.dflashAcceptedTokens - metrics.dflashSteps
         try recordHeadCounts(into: &metrics.decodeWork)
 
         // Capture full end-of-turn state for instant multi-turn prefix reuse (`previous_response_id` / chat history)

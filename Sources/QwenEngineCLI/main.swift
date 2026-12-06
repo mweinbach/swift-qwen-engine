@@ -586,12 +586,28 @@ private func runPrompt(_ cfg: CLIArgs) throws {
 
 // MARK: - Benchmark Suite (AR vs DFlash2 + Tap Comparison + Greedy Parity)
 
+// The fastest speculative block is independent of the benchmark prompt.
+// Keep the trace-specific estimate next to the measured rate below.
+private func reportDFlashPeak(_ engine: Qwen4Engine) {
+    guard let peak = engine.dflashPeakRoofline() else { return }
+    print(String(format: "[DFlash2 peak] %.1f tok/s theoretical | %.0f outputs (all %d proposals + bonus) | %.2f ms/block at %.1f GB/s",
+                 peak.tokensPerSecond, peak.outputPerStep, DFlash2Model.numProposals, peak.idealStepMs, peak.peakGBs))
+    print(String(format: "  %.3f GB/block (target %.3f + draft %.3f + experts %.3f + state %.3f) | same %.0f experts/layer across the block, minimum head rechecks",
+                 peak.bytesPerStep / 1e9, peak.targetBytes / 1e9, peak.draftBytes / 1e9,
+                 peak.expertBytes / 1e9, peak.recurrentBytes / 1e9, peak.expertsPerLayer))
+}
+
 private func reportRoofline(_ engine: Qwen4Engine, work: DecodeWork, ms: Double) {
     guard ms > 0, work.outputTokens > 0,
           let r = engine.decodeRoofline(for: work),
           let original = engine.decodeRoofline(for: work, originalBF16: true) else { return }
     let actual = Double(work.outputTokens) * 1000 / ms
-    if work.speculative { print("  Four-token verifications \(work.shortVerifications)/\(work.steps)") }
+    if work.speculative, let peak = engine.dflashPeakRoofline() {
+        let offered = work.verifiedPositions - work.steps
+        print(String(format: "  DFlash2 accepted %d/%d proposals | %d/%d four-position passes | %.1f%% of theoretical peak",
+                     work.acceptedProposals, offered, work.shortVerifications, work.steps,
+                     100 * actual / peak.tokensPerSecond))
+    }
     if work.indexedTargetSteps + work.indexedDraftSteps > 0 {
         print(String(format: "  Exact vocabulary rows/pass (sum across positions) target %.1f | draft %.1f",
                      Double(work.targetRows) / Double(max(work.indexedTargetSteps, 1)),
@@ -600,7 +616,7 @@ private func reportRoofline(_ engine: Qwen4Engine, work: DecodeWork, ms: Double)
     print(String(format: "  %d steps | %.2f experts/layer | %.2f output/step | %.3f GB/step (target %.3f + experts %.3f + state %.3f + draft %.3f)",
                  work.steps, r.expertsPerLayer, r.outputPerStep, r.bytesPerStep / 1e9,
                  r.targetBytes / 1e9, r.expertBytes / 1e9, r.recurrentBytes / 1e9, r.draftBytes / 1e9))
-    print(String(format: "  [Roofline @ %.1f GB/s] Original %.1f | Current %.1f | Measured %.1f tok/s (%.1f%%, excludes first token per request)",
+    print(String(format: "  [Trace @ %.1f GB/s] BF16 limit %.1f | Current limit %.1f | Measured %.1f tok/s (%.1f%% of trace limit, excludes first token per request)",
                  r.peakGBs, original.tokensPerSecond, r.tokensPerSecond, actual, 100 * actual / r.tokensPerSecond))
 }
 
@@ -625,6 +641,7 @@ private func runBench(_ cfg: CLIArgs) throws {
     print(String(format: "[Decode Cache] %.2f GiB extra | Dense + full head %.3f GB -> %.3f GB before screening",
                  vb.decodeCacheGiB, Double(engine.weights.vramBytesDense + engine.weights.vramBytesLmHead) / 1e9,
                  Double(engine.decodeWeightBytes) / 1e9))
+    reportDFlashPeak(engine)
     var reference: [Int32]?
     for round in 1...cfg.repeatCount {
         if cfg.repeatCount > 1 { print("\n[Run \(round) of \(cfg.repeatCount)]") }
@@ -751,6 +768,7 @@ private func runBenchBatch(_ cfg: CLIArgs) throws {
         maxResidentExpertLayers: cfg.vramLayers
     )
 
+    reportDFlashPeak(engine)
     let prompts = [
         "What is 17 * 23? Show the steps briefly and give the final integer.",
         "Write a concise 4-line Swift function to check if a string is a palindrome.",

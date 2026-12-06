@@ -2,8 +2,8 @@
 # on every repeat and returns a nonzero exit code on any parity failure.
 [CmdletBinding()]
 param(
-    [ValidateSet('math', 'code', 'prose', 'long', 'batch')]
-    [string[]] $Cases = @('math', 'code', 'prose', 'long', 'batch'),
+    [ValidateSet('peak', 'math', 'code', 'prose', 'long', 'batch')]
+    [string[]] $Cases = @('peak', 'math', 'code', 'prose', 'long', 'batch'),
     [ValidateRange(1, 1000)]
     [int] $Repeat = 4,
     [switch] $CheckReference
@@ -20,6 +20,8 @@ $days = foreach ($i in 0..127) {
     "On day $($i + 1), the library checked out $(140 + $i % 20) books and received $(120 + $i % 9) returns."
 }
 $prompts = @{
+    # Intentionally repetitive. The target still verifies each proposal.
+    peak = 'Output the word ping exactly 300 times, separated by a single space. No introduction, numbering, punctuation, or newlines. Begin with ping.'
     math = 'Janet''s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers'' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers'' market?'
     code = 'Write a Swift function that merges two sorted arrays of integers in linear time. Include an example and explain the complexity.'
     prose = 'Explain how a database''s write-ahead log helps recovery after a power failure. Include a short example and distinguish durability from isolation.'
@@ -28,12 +30,17 @@ $prompts = @{
 
 function Invoke-Measurement([string] $Case, [int] $Runs) {
     $command = if ($Case -eq 'batch') { 'bench-batch' } else { 'bench' }
-    $limit = if ($Case -in 'batch', 'long') { 96 } else { 192 }
-    $options = @($command, '--max-seq-len', 8192, '--effort', 'high', '--max-tokens', $limit, '--repeat', $Runs)
+    # One prefill token plus 32 complete eight-position blocks for the peak test.
+    $limit = if ($Case -eq 'peak') { 257 } elseif ($Case -in 'batch', 'long') { 96 } else { 192 }
+    $effort = if ($Case -eq 'peak') { 'off' } else { 'high' }
+    $options = @($command, '--max-seq-len', 8192, '--effort', $effort, '--max-tokens', $limit, '--repeat', $Runs)
     if ($Case -ne 'batch') { $options += @('--prompt', $prompts[$Case]) }
     $log = @(& $engine @options)
     $log | Out-Host
     if ($LASTEXITCODE) { throw "Benchmark failed for $Case (exit $LASTEXITCODE)" }
+    if ($Case -eq 'peak' -and !($log -match '^\[DFlash2 peak\] [\d.]+ tok/s theoretical')) {
+        throw 'DFlash2 peak could not be calculated. Check the drafter and device bandwidth.'
+    }
     $groups = if ($Case -eq 'batch') { 3 } else { 1 }
     $tokens = @($log -match '^  Token digests? ')
     if ($tokens.Count -ne $groups * $Runs) { throw "Missing token digests for $Case" }

@@ -8,6 +8,19 @@ import QwenCUDA
 /// Compare optimized kernels with independent references using deterministic
 /// inputs. These checks do not require loading a model.
 func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: CublasHandle) throws {
+    // The best case verifies one sequence, shares eight experts in each
+    // layer, and performs both the cutoff and refinement dot products.
+    for indexed in [false, true] {
+        let work = DecodeWork.idealDFlash2(layers: 40, expertsPerToken: 8, indexed: indexed)
+        guard work.speculative, work.steps == 1, work.sequences == 1, work.expertReads == 320,
+              work.verifiedPositions == 8, work.acceptedProposals == 7, work.outputTokens == 8,
+              work.indexedTargetSteps == (indexed ? 1 : 0), work.targetRows == (indexed ? 16 : 0),
+              work.indexedDraftSteps == (indexed ? 1 : 0), work.draftRows == (indexed ? 224 : 0) else {
+            throw CheckFailure("Incorrect DFlash2 peak work estimate")
+        }
+    }
+    print("[TEST] DFlash2 full-block traffic with and without vocabulary screening: PASS")
+
     // Both packed and raw tiles, including zeros, sign bits, full mantissas,
     // exponent boundaries, partial batches, and both result types.
     do {
@@ -136,6 +149,26 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
                 try kernels.bf16GemmSkinny(w: dw.ptr, x: dx.ptr, y: logits.ptr, m: m, k: k, t: t, yIsF32: true, stream: stream)
                 try select()
                 let reference = try result()
+                if n == 16 && t == 8 {
+                    // Both ranking passes use the same GPU selector. Compare
+                    // its IDs and scores to an independent full CPU sort too.
+                    var exact = [Float](repeating: 0, count: t * m)
+                    try exact.withUnsafeMutableBytes { try logits.copyToHost($0.baseAddress!, bytes: $0.count) }
+                    for r in 0..<t {
+                        let start = r * m
+                        let order = (0..<m).sorted { a, b in
+                            let av = exact[start + a], bv = exact[start + b]
+                            return av == bv ? a < b : av > bv
+                        }
+                        for j in 0..<n {
+                            let column = order[j], out = r * n + j
+                            guard reference[out] == UInt32(column),
+                                  Float(bitPattern: reference[t * n + out]) == exact[start + column] else {
+                                throw CheckFailure("DFlash2 top-16 mismatch at row \(r), rank \(j)")
+                            }
+                        }
+                    }
+                }
                 try kernels.rankHead(cublas: cublas, w: dw.ptr, x: dx.ptr, logits: logits.ptr,
                                      vocab: m, hidden: k, t: t, k: n, ids: ids.ptr, stream: stream, select: select)
                 guard reference.first == 1, try result() == reference else {

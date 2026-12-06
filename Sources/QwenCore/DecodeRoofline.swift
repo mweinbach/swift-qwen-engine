@@ -9,10 +9,32 @@ public struct DecodeWork: Sendable {
     public internal(set) var outputTokens = 0
     public internal(set) var speculative = false
     public internal(set) var shortVerifications = 0
+    /// Counts the anchor and all positions checked, including discarded proposals.
+    public internal(set) var verifiedPositions = 0
+    public internal(set) var acceptedProposals = 0
     public internal(set) var indexedTargetSteps = 0
     public internal(set) var targetRows = 0
     public internal(set) var indexedDraftSteps = 0
     public internal(set) var draftRows = 0
+
+    /// One full block. The same top-k experts serve every position, all
+    /// proposals match, and the target emits the bonus token. Screening
+    /// scores the initial k candidates exactly, then rechecks at least k
+    /// candidates in refinement (one per winner, including the cutoff).
+    package static func idealDFlash2(layers: Int, expertsPerToken: Int, indexed: Bool) -> DecodeWork {
+        let width = DFlash2Model.blockSize
+        let proposals = DFlash2Model.numProposals
+        var work = DecodeWork(steps: 1, sequences: 1, expertReads: layers * expertsPerToken,
+                              outputTokens: width, speculative: true,
+                              verifiedPositions: width, acceptedProposals: proposals)
+        if indexed {
+            work.indexedTargetSteps = 1
+            work.targetRows = 2 * width
+            work.indexedDraftSteps = 1
+            work.draftRows = 2 * proposals * DFlash2Model.selectorTopK
+        }
+        return work
+    }
 }
 
 /// An optimistic streaming bound for this checkpoint and routing trace.
@@ -48,9 +70,20 @@ extension Qwen4Engine {
         work.draftRows = counters.draftRows
     }
 
+    /// Optimistic single-stream bandwidth limit of the loaded DFlash2 path.
+    /// This deliberately depends on the checkpoint and active caches only.
+    /// Use decodeRoofline(for:) for the routing and acceptance of a real run.
+    public func dflashPeakRoofline() -> DecodeRoofline? {
+        guard dflash != nil else { return nil }
+        let ideal = DecodeWork.idealDFlash2(layers: weights.config.numLayers,
+                                             expertsPerToken: weights.config.numExpertsPerTok,
+                                             indexed: kernels.indexedHeadBytes > 0)
+        return decodeRoofline(for: ideal)
+    }
+
     public func decodeRoofline(for work: DecodeWork, originalBF16: Bool = false) -> DecodeRoofline? {
         let bandwidth = device.info.theoreticalBandwidthGBs
-        guard work.steps > 0, bandwidth > 0 else { return nil }
+        guard work.steps > 0, bandwidth > 0, !work.speculative || dflash != nil else { return nil }
         let cfg = weights.config
         let steps = Double(work.steps)
         let base = Int(weights.vramBytesDense + weights.vramBytesLmHead)
@@ -74,9 +107,12 @@ extension Qwen4Engine {
         let passes = work.speculative ? 3 : 2
         var draft = 0
         if work.speculative, let df = dflash {
-            // The selector gathers a few rows of each codebook. Do not charge
-            // two full codebooks. The context pass rereads K,V slices of QKV.
+            // The lattice uses one anchor, k predecessors for subsequent
+            // slots and k successors per slot. Charge each logical row once
+            // per slot. The context pass rereads the K,V slices of QKV.
             draft = Int(df.totalWeightBytes) - df.predCodebook.byteCount - df.succCodebook.byteCount
+            let candidateRows = 1 + (2 * DFlash2Model.numProposals - 1) * DFlash2Model.selectorTopK
+            draft += candidateRows * DFlash2Model.selectorRank * 2
             draft += df.layers.count * 512 * cfg.hiddenSize * 2
             draft += weights.lmHead.byteCount
             if !originalBF16 {

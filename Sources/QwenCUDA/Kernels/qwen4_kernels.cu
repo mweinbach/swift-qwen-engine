@@ -1565,118 +1565,74 @@ extern "C" __global__ void dflash_sliding_attn_bf16(
     out[(uint64_t)(t * 16 + h) * 128 + d] = f32_to_bf16((l_i > 0.0f) ? (acc / l_i) : 0.0f);
 }
 
-/// Fast GPU Top-16 Stage 1 (grid=(128, rows, 1), block=(256, 1, 1))
-extern "C" __global__ void topk16_stage1_f32(
-    const float* __restrict__ logits,
-    float* __restrict__ out_vals,
-    int32_t* __restrict__ out_ids,
-    uint32_t vocab_size
+// Select the best 16 from up to 2048 candidates. Each thread owns eight
+// scores in registers. Reduce first within a warp, then across eight warp
+// winners. All warps recover the same winning ID to exclude on the next pass.
+template<bool MERGE>
+__device__ __forceinline__ void select_16(
+    const float* __restrict__ scores, const int32_t* __restrict__ indices,
+    uint32_t start, uint32_t end, float* __restrict__ out_vals, int32_t* __restrict__ out_ids
 ) {
-    uint32_t bid = blockIdx.x;
-    uint32_t row = blockIdx.y;
-    uint32_t tid = threadIdx.x;
-    const float* row_ptr = logits + (uint64_t)row * vocab_size;
-
-    uint32_t chunk = (vocab_size + 127u) / 128u;
-    uint32_t c_start = bid * chunk;
-    uint32_t c_end = c_start + chunk;
-    if (c_end > vocab_size) c_end = vocab_size;
-
-    float vals[8];
-    int32_t ids[8];
-    int count = 0;
-    for (uint32_t idx = c_start + tid; idx < c_end && count < 8; idx += 256) {
-        vals[count] = __ldg(row_ptr + idx);
-        ids[count] = (int32_t)idx;
-        ++count;
+    uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    constexpr uint32_t invalid = 0xffffffffu;
+    constexpr float empty = -1e38f;
+    float v[8];
+    uint32_t id[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint32_t i = start + tid + 256u * j;
+        v[j] = i < end ? scores[i] : empty;
+        id[j] = MERGE ? (uint32_t)indices[i] : i;
     }
-
-    __shared__ float sm_v[256];
-    __shared__ int32_t sm_i[256];
-    uint64_t dst_base = (uint64_t)(row * 128 + bid) * 16;
-
-    for (int k = 0; k < 16; ++k) {
-        float bv = -1e38f;
-        int32_t bi = -1;
-        for (int j = 0; j < count; ++j) {
-            if (vals[j] > bv) { bv = vals[j]; bi = ids[j]; }
+    __shared__ float warp_values[8];
+    __shared__ uint32_t warp_ids[8];
+    #pragma unroll 1
+    for (int rank = 0; rank < 16; ++rank) {
+        float best = empty;
+        uint32_t winner = invalid;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            // For a given thread, equal scores occur in increasing ID
+            // order, including the merge of disjoint vocabulary chunks.
+            if (v[j] > best) { best = v[j]; winner = id[j]; }
         }
-        sm_v[tid] = bv; sm_i[tid] = bi;
+        float wmax = warp_reduce_max(best);
+        uint32_t wid = __reduce_min_sync(0xffffffffu, best == wmax ? winner : invalid);
+        if (lane == 0) { warp_values[warp] = wmax; warp_ids[warp] = wid; }
         __syncthreads();
-
-        for (int step = 128; step > 0; step >>= 1) {
-            if ((int)tid < step) {
-                float ov = sm_v[tid + step];
-                int32_t oi = sm_i[tid + step];
-                if (ov > sm_v[tid] || (ov == sm_v[tid] && oi >= 0 && (sm_i[tid] < 0 || oi < sm_i[tid]))) {
-                    sm_v[tid] = ov; sm_i[tid] = oi;
-                }
-            }
-            __syncthreads();
-        }
-        int32_t win_i = sm_i[0];
+        float value = lane < 8 ? warp_values[lane] : empty;
+        uint32_t candidate = lane < 8 ? warp_ids[lane] : invalid;
+        float maximum = warp_reduce_max(value);
+        uint32_t selected = __reduce_min_sync(0xffffffffu, value == maximum ? candidate : invalid);
         if (tid == 0) {
-            out_vals[dst_base + k] = sm_v[0];
-            out_ids[dst_base + k] = win_i;
+            out_vals[rank] = maximum;
+            out_ids[rank] = (int32_t)selected;
         }
-        for (int j = 0; j < count; ++j) {
-            if (ids[j] == win_i) vals[j] = -1e38f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (id[j] == selected) v[j] = empty;
         }
         __syncthreads();
     }
 }
 
-/// Fast GPU Top-16 Stage 2 (grid=(rows, 1, 1), block=(256, 1, 1))
-extern "C" __global__ void topk16_stage2_f32(
-    const float* __restrict__ cand_vals,
-    const int32_t* __restrict__ cand_ids,
-    float* __restrict__ out_vals,
-    int32_t* __restrict__ out_ids
+extern "C" __global__ void topk16_stage1_f32(
+    const float* __restrict__ logits, float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids, uint32_t vocab_size
 ) {
-    uint32_t row = blockIdx.x;
-    uint32_t tid = threadIdx.x;
-    uint64_t base = (uint64_t)row * 2048;
+    uint32_t chunk = (vocab_size + 127u) / 128u;
+    uint32_t start = blockIdx.x * chunk;
+    uint32_t dst = (blockIdx.y * 128u + blockIdx.x) * 16u;
+    select_16<false>(logits + blockIdx.y * vocab_size, nullptr, start,
+                     min(start + chunk, vocab_size), out_vals + dst, out_ids + dst);
+}
 
-    float vals[8];
-    int32_t ids[8];
-    for (int c = 0; c < 8; ++c) {
-        uint32_t idx = (uint32_t)c * 256 + tid;
-        vals[c] = cand_vals[base + idx];
-        ids[c] = cand_ids[base + idx];
-    }
-
-    __shared__ float sm_v[256];
-    __shared__ int32_t sm_i[256];
-
-    for (int k = 0; k < 16; ++k) {
-        float bv = -1e38f;
-        int32_t bi = -1;
-        for (int j = 0; j < 8; ++j) {
-            if (vals[j] > bv) { bv = vals[j]; bi = ids[j]; }
-        }
-        sm_v[tid] = bv; sm_i[tid] = bi;
-        __syncthreads();
-
-        for (int step = 128; step > 0; step >>= 1) {
-            if ((int)tid < step) {
-                float ov = sm_v[tid + step];
-                int32_t oi = sm_i[tid + step];
-                if (ov > sm_v[tid] || (ov == sm_v[tid] && oi >= 0 && (sm_i[tid] < 0 || oi < sm_i[tid]))) {
-                    sm_v[tid] = ov; sm_i[tid] = oi;
-                }
-            }
-            __syncthreads();
-        }
-        int32_t win_i = sm_i[0];
-        if (tid == 0) {
-            out_vals[row * 16 + k] = sm_v[0];
-            out_ids[row * 16 + k] = win_i;
-        }
-        for (int j = 0; j < 8; ++j) {
-            if (ids[j] == win_i) vals[j] = -1e38f;
-        }
-        __syncthreads();
-    }
+extern "C" __global__ void topk16_stage2_f32(
+    const float* __restrict__ cand_vals, const int32_t* __restrict__ cand_ids,
+    float* __restrict__ out_vals, int32_t* __restrict__ out_ids
+) {
+    uint32_t base = blockIdx.x * 2048u, dst = blockIdx.x * 16u;
+    select_16<true>(cand_vals + base, cand_ids + base, 0u, 2048u, out_vals + dst, out_ids + dst);
 }
 
 /// DFlash2 Low-Rank Candidate Selector Lattice Scorer:
@@ -3932,6 +3888,13 @@ extern "C" __global__ void moe_build_expert_groups(
     }
 }
 
+// Each uint4 spans four banks. Eight consecutive lanes read vectors
+// 0,4,...,28 of a tile. XOR bits 3 and 4 into the low two bits so the
+// eight reads use distinct bank groups while sequential stores still do too.
+__device__ __forceinline__ uint32_t moe_vector_slot(uint32_t i) {
+    return i ^ ((i >> 3) & 3u);
+}
+
 template <int CNT_MAX>
 __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
     const uint4* __restrict__ x_u4,
@@ -3960,7 +3923,7 @@ __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
             uint32_t k = i >> 7;
             uint32_t kk = i & 127u;
             uint32_t tok = (uint32_t)(sm_pairs[k] >> 3);
-            sm_x[k][kk] = __ldg(x_u4 + (uint64_t)tok * 256u + bp * 128u + kk);
+            sm_x[k][moe_vector_slot(kk)] = __ldg(x_u4 + (uint64_t)tok * 256u + bp * 128u + kk);
         }
         __syncthreads();
 
@@ -3974,13 +3937,13 @@ __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
         #pragma unroll
         for (int k = 0; k < CNT_MAX; ++k) {
             if (k < (int)cnt) {
-                uint4 xa0 = sm_x[k][lane * 4u + 0u];
-                uint4 xb0 = sm_x[k][lane * 4u + 1u];
+                uint4 xa0 = sm_x[k][moe_vector_slot(lane * 4u + 0u)];
+                uint4 xb0 = sm_x[k][moe_vector_slot(lane * 4u + 1u)];
                 g_acc[k] = fmaf(dot_fp4_block16_reg(gw.x, gw.y, xa0, xb0), gs0, g_acc[k]);
                 u_acc[k] = fmaf(dot_fp4_block16_reg(uw.x, uw.y, xa0, xb0), us0, u_acc[k]);
 
-                uint4 xa1 = sm_x[k][lane * 4u + 2u];
-                uint4 xb1 = sm_x[k][lane * 4u + 3u];
+                uint4 xa1 = sm_x[k][moe_vector_slot(lane * 4u + 2u)];
+                uint4 xb1 = sm_x[k][moe_vector_slot(lane * 4u + 3u)];
                 g_acc[k] = fmaf(dot_fp4_block16_reg(gw.z, gw.w, xa1, xb1), gs1, g_acc[k]);
                 u_acc[k] = fmaf(dot_fp4_block16_reg(uw.z, uw.w, xa1, xb1), us1, u_acc[k]);
             }
@@ -4065,8 +4028,8 @@ __device__ __forceinline__ void nvfp4_moe_down_grouped_impl(
     for (int k = 0; k < CNT_MAX; ++k) {
         if (k < (int)cnt) {
             uint32_t off = hlane * 4u;
-            float e0 = dot_fp4_block16_reg(wv.x, wv.y, sm_inter[k][off + 0u], sm_inter[k][off + 1u]);
-            float e1 = dot_fp4_block16_reg(wv.z, wv.w, sm_inter[k][off + 2u], sm_inter[k][off + 3u]);
+            float e0 = dot_fp4_block16_reg(wv.x, wv.y, sm_inter[k][moe_vector_slot(off + 0u)], sm_inter[k][moe_vector_slot(off + 1u)]);
+            float e1 = dot_fp4_block16_reg(wv.z, wv.w, sm_inter[k][moe_vector_slot(off + 2u)], sm_inter[k][moe_vector_slot(off + 3u)]);
             float acc = fmaf(e0, s0, e1 * s1) * sm_gs[k];
             acc += __shfl_xor_sync(0xffffffffu, acc, 8);
             acc += __shfl_xor_sync(0xffffffffu, acc, 4);
@@ -4120,7 +4083,7 @@ extern "C" __global__ void nvfp4_moe_down_grouped(
     for (uint32_t i = tid; i < total_u4; i += 256u) {
         uint32_t k = i >> 6;
         uint32_t kk = i & 63u;
-        sm_inter[k][kk] = __ldg(inter_u4 + (uint64_t)sm_pairs[k] * 64u + kk);
+        sm_inter[k][moe_vector_slot(kk)] = __ldg(inter_u4 + (uint64_t)sm_pairs[k] * 64u + kk);
     }
     __syncthreads();
 
