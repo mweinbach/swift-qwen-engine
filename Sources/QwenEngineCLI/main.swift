@@ -590,7 +590,7 @@ private func runPrompt(_ cfg: CLIArgs) throws {
 // Keep the trace-specific estimate next to the measured rate below.
 private func reportDFlashPeak(_ engine: Qwen4Engine) {
     guard let peak = engine.dflashPeakRoofline() else { return }
-    print(String(format: "[DFlash2 peak] %.1f tok/s theoretical | %.0f outputs (all %d proposals + bonus) | %.2f ms/block at %.1f GB/s",
+    print(String(format: "[DFlash2 peak] %.1f tok/s theoretical with full drafting | %.0f outputs (all %d proposals + bonus) | %.2f ms/block at %.1f GB/s",
                  peak.tokensPerSecond, peak.outputPerStep, DFlash2Model.numProposals, peak.idealStepMs, peak.peakGBs))
     print(String(format: "  %.3f GB/block (target %.3f + draft %.3f + experts %.3f + state %.3f) | same %.0f experts/layer across the block, minimum head rechecks",
                  peak.bytesPerStep / 1e9, peak.targetBytes / 1e9, peak.draftBytes / 1e9,
@@ -604,9 +604,15 @@ private func reportRoofline(_ engine: Qwen4Engine, work: DecodeWork, ms: Double)
     let actual = Double(work.outputTokens) * 1000 / ms
     if work.speculative, let peak = engine.dflashPeakRoofline() {
         let offered = work.verifiedPositions - work.steps
-        print(String(format: "  DFlash2 accepted %d/%d proposals | %d/%d four-position passes | %.1f%% of theoretical peak",
-                     work.acceptedProposals, offered, work.shortVerifications, work.steps,
-                     100 * actual / peak.tokensPerSecond))
+        if work.modelDrafts == work.steps {
+            print(String(format: "  DFlash2 accepted %d/%d proposals | %d/%d four-position passes | %.1f%% of theoretical peak",
+                         work.acceptedProposals, offered, work.shortVerifications, work.steps,
+                         100 * actual / peak.tokensPerSecond))
+        } else {
+            print("  DFlash2 model drafts \(work.modelDrafts) (\(work.acceptedProposals - work.acceptedFromLookup)/\(offered - work.lookupProposals) accepted)" +
+                  " | Prompt lookup \(work.lookupSteps) (\(work.acceptedFromLookup)/\(work.lookupProposals) accepted)" +
+                  " | Target only \(work.targetOnlySteps)")
+        }
     }
     if work.indexedTargetSteps + work.indexedDraftSteps > 0 {
         print(String(format: "  Exact vocabulary rows/pass (sum across positions) target %.1f | draft %.1f",
@@ -618,6 +624,10 @@ private func reportRoofline(_ engine: Qwen4Engine, work: DecodeWork, ms: Double)
                  r.targetBytes / 1e9, r.expertBytes / 1e9, r.recurrentBytes / 1e9, r.draftBytes / 1e9))
     print(String(format: "  [Trace @ %.1f GB/s] BF16 limit %.1f | Current limit %.1f | Measured %.1f tok/s (%.1f%% of trace limit, excludes first token per request)",
                  r.peakGBs, original.tokensPerSecond, r.tokensPerSecond, actual, 100 * actual / r.tokensPerSecond))
+    // Estimated matrix and state bytes over elapsed time, not a DRAM counter.
+    let stepMs = ms / Double(work.steps)
+    print(String(format: "  Modeled traffic %.1f GB/s | %.2f ms/step measured | %.2f ms/step at peak bandwidth",
+                 r.bytesPerStep / (stepMs * 1e6), stepMs, r.idealStepMs))
 }
 
 private func runBench(_ cfg: CLIArgs) throws {

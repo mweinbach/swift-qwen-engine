@@ -78,6 +78,32 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
+// Reduce several independent dot products in the original XOR order.
+// At each shuffle, partner lanes keep opposite halves of the remaining
+// rows and send the other half. After log2(T) exchanges, each group of
+// WIDTH / T lanes finishes one row. All lanes must enter together.
+template <int T, int WIDTH = 32>
+__device__ __forceinline__ float warp_sum_rows(float (&a)[T], uint32_t lane) {
+    static_assert(T > 0 && T <= WIDTH && (T & (T - 1)) == 0, "row count must be a power of two");
+    constexpr int group = WIDTH / T;
+    #pragma unroll
+    for (int stride = WIDTH / 2; stride >= group; stride >>= 1) {
+        #pragma unroll
+        for (int j = 0; j < stride / group; ++j) {
+            float left = a[j], right = a[j + stride / group];
+            float send = (lane & stride) ? left : right;
+            float keep = (lane & stride) ? right : left;
+            a[j] = keep + __shfl_xor_sync(0xffffffffu, send, stride);
+        }
+    }
+    float value = a[0];
+    #pragma unroll
+    for (int step = group / 2; step > 0; step >>= 1) {
+        value += __shfl_xor_sync(0xffffffffu, value, step);
+    }
+    return value;
+}
+
 __device__ __forceinline__ float warp_reduce_max(float v) {
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
@@ -1904,13 +1930,9 @@ __device__ __forceinline__ void hc_mix_down_t_impl(
     }
 
     if (valid) {
-        #pragma unroll
-        for (int ti = 0; ti < T_STATIC; ++ti) {
-            if (ti < (int)t_cnt) {
-                float ws = warp_reduce_sum(acc[ti]);
-                if (lane == 0) sm_red[row_local][ti][sub_w] = ws;
-            }
-        }
+        constexpr uint32_t group = 32 / T_STATIC;
+        float ws = warp_sum_rows(acc, lane);
+        if (lane % group == 0) sm_red[row_local][lane / group][sub_w] = ws;
     }
     __syncthreads();
     if (valid && sub_w == 0 && lane < t_cnt) {
@@ -1968,8 +1990,8 @@ __device__ __forceinline__ void hc_mix_up_t_impl(
     const uint32_t* __restrict__ packed
 ) {
     uint32_t lane = threadIdx.x & 31;
-    // SIMT lane-parallel accumulation: lane `l` (< t_cnt) owns token `t0 + l`!
-    // ZERO acc[8] array, ZERO serialized lane-0 sigmoid/h_norm stalls!
+    constexpr uint32_t group = 32 / T_STATIC;
+    uint32_t pos = lane / group;
     float my_acc = 0.0f;
     uint32_t hc_stride = hc_count * hidden_dim;
 
@@ -1978,29 +2000,30 @@ __device__ __forceinline__ void hc_mix_up_t_impl(
         uint64_t row = (uint64_t)s * hidden_dim + d;
         uint4 wv = packed ? load_bf16_tile(w_u4, packed, reinterpret_cast<const uint8_t*>(packed + 8192u * 96u), (uint32_t)row, lane)
                           : __ldg(w_u4 + row * 32 + lane);
-        float my_dot = 0.0f;
+        float acc[T_STATIC] = {};
         #pragma unroll
         for (int ti = 0; ti < T_STATIC; ++ti) {
             if (ti < (int)t_cnt) {
-                float p = fma_bf16x8(wv, __ldg(low + ti * 32 + lane), 0.0f);
-                float dot_val = warp_reduce_sum(p);
-                if (lane == (uint32_t)ti) my_dot = dot_val;
+                acc[ti] = fma_bf16x8(wv, __ldg(low + ti * 32 + lane), 0.0f);
             }
         }
-        if (lane < t_cnt) {
+        float my_dot = warp_sum_rows(acc, lane);
+        if (lane % group == 0 && pos < t_cnt) {
             float mw = sigmoidf_fast(bf16_to_f32(f32_to_bf16(my_dot)));
-            float hn = bf16_to_f32(__ldg(h_norm + (uint64_t)(t0 + lane) * hc_stride + row));
+            float hn = bf16_to_f32(__ldg(h_norm + (uint64_t)(t0 + pos) * hc_stride + row));
             my_acc = fmaf(mw, hn, my_acc);
         }
     }
-    if (lane < t_cnt) {
-        out[(uint64_t)(t0 + lane) * hidden_dim + d] = f32_to_bf16(my_acc * (1.0f / (float)hc_count));
+    if (lane % group == 0 && pos < t_cnt) {
+        out[(uint64_t)(t0 + pos) * hidden_dim + d] = f32_to_bf16(my_acc * (1.0f / (float)hc_count));
     }
 }
 
-/// Fused Multi-T HC Mix-Up + Sigmoid Reduce across 4 streams (ZERO spills + SIMT parallel lane reduction!).
+/// Fused HC mix-up and sigmoid reduction across four streams.
+/// The 128-thread blocks here and in the shared down projection target
+/// full warp occupancy for these short dot products on Blackwell.
 /// Launch: grid=(2048 / 4 = 512, (T + 7) / 8, 1), block=(128, 1, 1) (4 warps/block, 1 warp = 1 hidden coord d).
-extern "C" __global__ void hc_mix_up_reduce_bf16(
+extern "C" __global__ void __launch_bounds__(128, 12) hc_mix_up_reduce_bf16(
     const uint16_t* __restrict__ w_up,       // [8192, 256] BF16
     const uint16_t* __restrict__ low,        // [T, 256] BF16
     const uint16_t* __restrict__ h_norm,     // [T, 8192] BF16
@@ -2056,7 +2079,7 @@ __device__ __forceinline__ void moe_preproj_t_impl(
         for (int ti = 0; ti < T_STATIC; ++ti) acc[ti] = 0.0f;
 
         if (packed) {
-            #pragma unroll 4
+            #pragma unroll 2
             for (uint32_t i = 0; i < 8u; ++i) {
                 uint4 w = load_bf16_tile(w_u4, packed, bases, r * 8u + i, lane);
                 #pragma unroll
@@ -2086,13 +2109,10 @@ __device__ __forceinline__ void moe_preproj_t_impl(
             }
             __syncthreads();
         }
-        #pragma unroll
-        for (int ti = 0; ti < T_STATIC; ++ti) {
-            if (ti < (int)t_cnt) {
-                float sum = warp_reduce_sum(acc[ti]);
-                if (lane == 0) router_logits[(uint64_t)(t0 + (uint32_t)ti) * 256 + r] = sum;
-            }
-        }
+        constexpr uint32_t group = 32 / T_STATIC;
+        uint32_t ti = lane / group;
+        float sum = warp_sum_rows(acc, lane);
+        if (lane % group == 0 && ti < t_cnt) router_logits[(uint64_t)(t0 + ti) * 256 + r] = sum;
     } else if (bid < 384u) {
         uint32_t ch = (bid - 128u) * 2u + warp;
         const uint4* wg = w_u4 + (uint64_t)(256u + ch) * k_u4;
@@ -2103,7 +2123,7 @@ __device__ __forceinline__ void moe_preproj_t_impl(
         for (int ti = 0; ti < T_STATIC; ++ti) { ga[ti] = 0.0f; ua[ti] = 0.0f; }
 
         if (packed) {
-            #pragma unroll 4
+            #pragma unroll 2
             for (uint32_t i = 0; i < 8u; ++i) {
                 uint4 g = load_bf16_tile(w_u4, packed, bases, (256u + ch) * 8u + i, lane);
                 uint4 u = load_bf16_tile(w_u4, packed, bases, (768u + ch) * 8u + i, lane);
@@ -2141,17 +2161,14 @@ __device__ __forceinline__ void moe_preproj_t_impl(
             }
             __syncthreads();
         }
-        #pragma unroll
-        for (int ti = 0; ti < T_STATIC; ++ti) {
-            if (ti < (int)t_cnt) {
-                float gs = warp_reduce_sum(ga[ti]);
-                float us = warp_reduce_sum(ua[ti]);
-                if (lane == 0) {
-                    float gb = bf16_to_f32(f32_to_bf16(gs));
-                    float ub = bf16_to_f32(f32_to_bf16(us));
-                    shared_inter[(uint64_t)(t0 + (uint32_t)ti) * 512 + ch] = f32_to_bf16(siluf_fast(gb) * ub);
-                }
-            }
+        constexpr uint32_t group = 32 / T_STATIC;
+        uint32_t ti = lane / group;
+        float gs = warp_sum_rows(ga, lane);
+        float us = warp_sum_rows(ua, lane);
+        if (lane % group == 0 && ti < t_cnt) {
+            float gb = bf16_to_f32(f32_to_bf16(gs));
+            float ub = bf16_to_f32(f32_to_bf16(us));
+            shared_inter[(uint64_t)(t0 + ti) * 512 + ch] = f32_to_bf16(siluf_fast(gb) * ub);
         }
     } else {
         const uint4* ws = w_u4 + (uint64_t)1280u * k_u4;
@@ -2182,8 +2199,7 @@ __device__ __forceinline__ void moe_preproj_t_impl(
     }
 }
 
-/// Fused Multi-T MoE Pre-Projection (ZERO spills + K_TILE=512 shared-memory x reuse!).
-/// Launch: grid=(193, (T + 7) / 8, 1), block=(128, 1, 1) (4 warps/block).
+/// Fused MoE pre-projection, two warps per block, 385 blocks per token tile.
 extern "C" __global__ void moe_preproj_fused_bf16(
     const uint16_t* __restrict__ w_pre,        // [1281, 2048] BF16
     const uint16_t* __restrict__ x,            // [T, 2048] BF16
@@ -2217,7 +2233,7 @@ extern "C" __global__ void moe_preproj_fused_bf16(
 
 /// High-BW Multi-T Shared-Down Projection [2048, 512]: 4 warps/block -> 512 blocks (3.01 blocks/SM!).
 /// Launch: grid=(2048 / 4 = 512, (T + 7) / 8, 1), block=(128, 1, 1).
-extern "C" __global__ void shared_down_fast_bf16(
+extern "C" __global__ void __launch_bounds__(128, 12) shared_down_fast_bf16(
     const uint16_t* __restrict__ w_down,   // [2048, 512] BF16
     const uint16_t* __restrict__ x_inter,  // [T, 512] BF16
     uint16_t* __restrict__ out,            // [T, 2048] BF16
@@ -2231,14 +2247,7 @@ extern "C" __global__ void shared_down_fast_bf16(
     uint32_t t0 = blockIdx.y * 8u;
     uint32_t t_cnt = (t0 + 8u <= t_total) ? 8u : (t_total - t0);
 
-    __shared__ uint4 sm_x[8][64];
     const uint4* x_u4 = reinterpret_cast<const uint4*>(x_inter) + (uint64_t)t0 * 64;
-    uint32_t total_u4 = t_cnt * 64u;
-    for (uint32_t i = tid; i < total_u4; i += 128u) {
-        sm_x[i >> 6][i & 63u] = __ldg(x_u4 + i);
-    }
-    __syncthreads();
-
     if (row >= hidden_dim) return;
     const uint4* w_u4 = reinterpret_cast<const uint4*>(w_down) + (uint64_t)row * 64;
     const uint8_t* bases = packed ? reinterpret_cast<const uint8_t*>(packed + 2048u * 2u * 96u) : nullptr;
@@ -2246,15 +2255,17 @@ extern "C" __global__ void shared_down_fast_bf16(
     uint4 wv0 = packed ? load_bf16_tile(raw, packed, bases, row * 2u, lane) : __ldg(w_u4 + lane);
     uint4 wv1 = packed ? load_bf16_tile(raw, packed, bases, row * 2u + 1u, lane) : __ldg(w_u4 + lane + 32u);
 
+    float sums[8] = {};
     #pragma unroll
     for (uint32_t ti = 0; ti < 8u; ++ti) {
         if (ti < t_cnt) {
-            float acc = fma_bf16x8(wv0, sm_x[ti][lane], 0.0f);
-            acc = fma_bf16x8(wv1, sm_x[ti][lane + 32u], acc);
-            float sum = warp_reduce_sum(acc);
-            if (lane == 0) out[(uint64_t)(t0 + ti) * hidden_dim + row] = f32_to_bf16(sum);
+            sums[ti] = fma_bf16x8(wv0, __ldg(x_u4 + ti * 64u + lane), 0.0f);
+            sums[ti] = fma_bf16x8(wv1, __ldg(x_u4 + ti * 64u + lane + 32u), sums[ti]);
         }
     }
+    float sum = warp_sum_rows(sums, lane);
+    uint32_t ti = lane / 4;
+    if (lane % 4 == 0 && ti < t_cnt) out[(uint64_t)(t0 + ti) * hidden_dim + row] = f32_to_bf16(sum);
 }
 
 /// Strided Causal Conv1D + SiLU (supports fused QKVZ input stride directly with ZERO copy!).
@@ -2676,7 +2687,7 @@ __device__ __forceinline__ void attend_kv_tiles(
     uint32_t kv_head, uint32_t count, const int32_t* __restrict__ groups,
     float& maximum, float& denom, float& acc
 ) {
-    constexpr uint32_t WARPS = DIM / 32, TILE = 32;
+    constexpr uint32_t WARPS = DIM / 32, TILE = 32; // one score per lane
     __shared__ float partial[TILE][WARPS + 1];
     uint32_t d = threadIdx.x, lane = d & 31u, warp = d >> 5;
     for (uint32_t base = 0; base < count; base += TILE) {
@@ -2700,10 +2711,9 @@ __device__ __forceinline__ void attend_kv_tiles(
             v[j] = active ? bf16_to_f32(__ldg(values + off)) : 0.0f;
         }
         #pragma unroll
-        for (uint32_t j = 0; j < TILE; ++j) {
-            float sum = warp_reduce_sum(q * k[j]);
-            if (lane == 0) partial[j][warp] = sum;
-        }
+        for (uint32_t j = 0; j < TILE; ++j) k[j] *= q;
+        float sum = warp_sum_rows(k, lane);
+        partial[lane][warp] = sum;
         __syncthreads();
         float score = 0.0f;
         if (lane < TILE) {
@@ -3898,7 +3908,7 @@ __device__ __forceinline__ uint32_t moe_vector_slot(uint32_t i) {
 template <int CNT_MAX>
 __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
     const uint4* __restrict__ x_u4,
-    const uint16_t sm_pairs[8],
+    const uint16_t* __restrict__ pairs,
     const uint4* __restrict__ g_q,
     const uint4* __restrict__ u_q,
     const uint16_t* __restrict__ g_s,
@@ -3922,7 +3932,7 @@ __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
         for (uint32_t i = tid; i < total_u4; i += 256u) {
             uint32_t k = i >> 7;
             uint32_t kk = i & 127u;
-            uint32_t tok = (uint32_t)(sm_pairs[k] >> 3);
+            uint32_t tok = (uint32_t)(pairs[k] >> 3);
             sm_x[k][moe_vector_slot(kk)] = __ldg(x_u4 + (uint64_t)tok * 256u + bp * 128u + kk);
         }
         __syncthreads();
@@ -3934,6 +3944,9 @@ __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
         fp8x2_to_f32x2(__ldg(g_s + idx), gs0, gs1);
         fp8x2_to_f32x2(__ldg(u_s + idx), us0, us1);
 
+        // Finish one 16-weight group across the tokens before decoding
+        // the next. This bounds the live FP4 conversions per thread and
+        // preserves each token's original pair of scaled FP32 additions.
         #pragma unroll
         for (int k = 0; k < CNT_MAX; ++k) {
             if (k < (int)cnt) {
@@ -3941,32 +3954,33 @@ __device__ __forceinline__ void nvfp4_moe_gate_up_grouped_impl(
                 uint4 xb0 = sm_x[k][moe_vector_slot(lane * 4u + 1u)];
                 g_acc[k] = fmaf(dot_fp4_block16_reg(gw.x, gw.y, xa0, xb0), gs0, g_acc[k]);
                 u_acc[k] = fmaf(dot_fp4_block16_reg(uw.x, uw.y, xa0, xb0), us0, u_acc[k]);
-
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < CNT_MAX; ++k) {
+            if (k < (int)cnt) {
                 uint4 xa1 = sm_x[k][moe_vector_slot(lane * 4u + 2u)];
                 uint4 xb1 = sm_x[k][moe_vector_slot(lane * 4u + 3u)];
                 g_acc[k] = fmaf(dot_fp4_block16_reg(gw.z, gw.w, xa1, xb1), gs1, g_acc[k]);
                 u_acc[k] = fmaf(dot_fp4_block16_reg(uw.z, uw.w, xa1, xb1), us1, u_acc[k]);
             }
         }
-        __syncthreads();
+        if (bp == 0) __syncthreads();
     }
 
-    #pragma unroll
-    for (int k = 0; k < CNT_MAX; ++k) {
-        if (k < (int)cnt) {
-            float g_sum = warp_reduce_sum(g_acc[k]) * g_gscale;
-            float u_sum = warp_reduce_sum(u_acc[k]) * u_gscale;
-            if (lane == 0u) {
-                out_inter[(uint64_t)sm_pairs[k] * 512u + ch] = f32_to_bf16(siluf_fast(g_sum) * u_sum);
-            }
-        }
+    constexpr uint32_t group = 32 / CNT_MAX;
+    float g_sum = warp_sum_rows(g_acc, lane) * g_gscale;
+    float u_sum = warp_sum_rows(u_acc, lane) * u_gscale;
+    uint32_t k = lane / group;
+    if (lane % group == 0 && k < cnt) {
+        out_inter[(uint64_t)pairs[k] * 512u + ch] = f32_to_bf16(siluf_fast(g_sum) * u_sum);
     }
 }
 
 /// Grouped NVFP4 MoE Gate/Up/SiLU: reads each unique expert's 1.125 MiB weights ONCE across all tokens sharing it!
 /// 8 warps/block = 8 output channels/block -> halves SMEM x loads & block launches!
 /// Launch: grid=(64, tile capacity, 1), block=(256, 1, 1).
-extern "C" __global__ void nvfp4_moe_gate_up_silu_grouped(
+extern "C" __global__ void __launch_bounds__(256, 4) nvfp4_moe_gate_up_silu_grouped(
     const uint16_t* __restrict__ x,              // [T, 2048] BF16
     const int32_t* __restrict__ group_expert,    // [tiles]
     const uint32_t* __restrict__ group_count,    // [tiles]
@@ -3980,18 +3994,12 @@ extern "C" __global__ void nvfp4_moe_gate_up_silu_grouped(
     uint32_t cnt = group_count[g];
     if (cnt == 0u) return;
 
-    uint32_t tid = threadIdx.x;
-    uint32_t warp = tid >> 5;
+    uint32_t warp = threadIdx.x >> 5;
     uint32_t ch = blockIdx.x * 8u + warp;
     uint32_t expert = (uint32_t)group_expert[g];
 
-    __shared__ uint16_t sm_pairs[8];
-    __shared__ uint4 sm_x[8][128]; // 16 KB
-    if (tid < cnt) {
-        sm_pairs[tid] = group_pairs[g * 8u + tid];
-    }
-    __syncthreads();
-
+    const uint16_t* pairs = group_pairs + g * 8u;
+    __shared__ uint4 sm_x[8][128];
     float g_gscale = gate_up_gscale[expert * 2u];
     float u_gscale = gate_up_gscale[expert * 2u + 1u];
 
@@ -4004,13 +4012,13 @@ extern "C" __global__ void nvfp4_moe_gate_up_silu_grouped(
     const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
 
     if (cnt == 1u) {
-        nvfp4_moe_gate_up_grouped_impl<1>(x_u4, sm_pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, 1u);
+        nvfp4_moe_gate_up_grouped_impl<1>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, 1u);
     } else if (cnt == 2u) {
-        nvfp4_moe_gate_up_grouped_impl<2>(x_u4, sm_pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, 2u);
+        nvfp4_moe_gate_up_grouped_impl<2>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, 2u);
     } else if (cnt <= 4u) {
-        nvfp4_moe_gate_up_grouped_impl<4>(x_u4, sm_pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, cnt);
+        nvfp4_moe_gate_up_grouped_impl<4>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, cnt);
     } else {
-        nvfp4_moe_gate_up_grouped_impl<8>(x_u4, sm_pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, cnt);
+        nvfp4_moe_gate_up_grouped_impl<8>(x_u4, pairs, g_q, u_q, g_s, u_s, g_gscale, u_gscale, out_inter, sm_x, ch, cnt);
     }
 }
 
@@ -4024,22 +4032,28 @@ __device__ __forceinline__ void nvfp4_moe_down_grouped_impl(
     uint32_t row, uint32_t hidden_dim, uint32_t cnt
 ) {
     uint32_t hlane = threadIdx.x & 15u;
+    // Split the same two groups here before the half-warp reduction.
+    float acc[CNT_MAX] = {};
     #pragma unroll
     for (int k = 0; k < CNT_MAX; ++k) {
         if (k < (int)cnt) {
             uint32_t off = hlane * 4u;
-            float e0 = dot_fp4_block16_reg(wv.x, wv.y, sm_inter[k][moe_vector_slot(off + 0u)], sm_inter[k][moe_vector_slot(off + 1u)]);
-            float e1 = dot_fp4_block16_reg(wv.z, wv.w, sm_inter[k][moe_vector_slot(off + 2u)], sm_inter[k][moe_vector_slot(off + 3u)]);
-            float acc = fmaf(e0, s0, e1 * s1) * sm_gs[k];
-            acc += __shfl_xor_sync(0xffffffffu, acc, 8);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 4);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 2);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 1);
-            if (hlane == 0u) {
-                partial_out[(uint64_t)sm_pairs[k] * hidden_dim + row] = acc;
-            }
+            acc[k] = dot_fp4_block16_reg(wv.x, wv.y, sm_inter[k][moe_vector_slot(off + 0u)], sm_inter[k][moe_vector_slot(off + 1u)]);
         }
     }
+    #pragma unroll
+    for (int k = 0; k < CNT_MAX; ++k) {
+        if (k < (int)cnt) {
+            uint32_t off = hlane * 4u;
+            float e1 = dot_fp4_block16_reg(wv.z, wv.w, sm_inter[k][moe_vector_slot(off + 2u)], sm_inter[k][moe_vector_slot(off + 3u)]);
+            acc[k] = fmaf(acc[k], s0, e1 * s1) * sm_gs[k];
+        }
+    }
+    constexpr uint32_t group = 16 / CNT_MAX;
+    float sum = warp_sum_rows<CNT_MAX, 16>(acc, hlane);
+    uint32_t k = hlane / group;
+    if (hlane % group == 0 && k < cnt)
+        partial_out[(uint64_t)sm_pairs[k] * hidden_dim + row] = sum;
 }
 
 /// Grouped NVFP4 MoE Down-Proj: reads each unique expert's 0.5625 MiB down weights ONCE across all tokens sharing it!
@@ -4076,14 +4090,13 @@ extern "C" __global__ void nvfp4_moe_down_grouped(
         sm_pairs[tid] = p;
         sm_gs[tid] = down_gscale[expert] * expert_weights[p];
     }
-    __syncthreads();
 
     const uint4* inter_u4 = reinterpret_cast<const uint4*>(inter);
     uint32_t total_u4 = cnt * 64u;
     for (uint32_t i = tid; i < total_u4; i += 256u) {
         uint32_t k = i >> 6;
         uint32_t kk = i & 63u;
-        sm_inter[k][moe_vector_slot(kk)] = __ldg(inter_u4 + (uint64_t)sm_pairs[k] * 64u + kk);
+        sm_inter[k][moe_vector_slot(kk)] = __ldg(inter_u4 + (uint64_t)group_pairs[g * 8u + k] * 64u + kk);
     }
     __syncthreads();
 

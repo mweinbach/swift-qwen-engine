@@ -167,7 +167,7 @@ def evaluate(engine, requests, models, speculative=True, full_weights=False, fre
     if len(done) == len(requests):
         return done
     env = os.environ.copy()
-    for name in ("QWEN_PACK_BF16", "QWEN_HEAD_INDEX", "QWEN_DRAFT_GAIN"):
+    for name in ("QWEN_PACK_BF16", "QWEN_HEAD_INDEX", "QWEN_DRAFT_GAIN", "QWEN_PROMPT_LOOKUP"):
         env.pop(name, None)
     if full_weights:
         env["QWEN_PACK_BF16"] = "0"

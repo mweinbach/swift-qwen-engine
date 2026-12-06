@@ -12,7 +12,7 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
     // layer, and performs both the cutoff and refinement dot products.
     for indexed in [false, true] {
         let work = DecodeWork.idealDFlash2(layers: 40, expertsPerToken: 8, indexed: indexed)
-        guard work.speculative, work.steps == 1, work.sequences == 1, work.expertReads == 320,
+        guard work.speculative, work.modelDrafts == 1, work.steps == 1, work.sequences == 1, work.expertReads == 320,
               work.verifiedPositions == 8, work.acceptedProposals == 7, work.outputTokens == 8,
               work.indexedTargetSteps == (indexed ? 1 : 0), work.targetRows == (indexed ? 16 : 0),
               work.indexedDraftSteps == (indexed ? 1 : 0), work.draftRows == (indexed ? 224 : 0) else {
@@ -20,6 +20,38 @@ func runDecodeTests(kernels: BlackwellKernels, stream: CudaStream, cublas: Cubla
         }
     }
     print("[TEST] DFlash2 full-block traffic with and without vocabulary screening: PASS")
+
+    // Lookup can only offer a complete span from this request. The anchor is
+    // already sampled, but is not in the forwarded token history yet.
+    do {
+        let width = DFlash2Model.numProposals
+        let n = PromptLookup.matchLength
+        let suffix = (0..<n).map { Int32(128 + $0) }
+        let copy = (0..<width).map { Int32(512 + $0) }
+        let anchor = suffix[n - 1]
+        var history = suffix + copy + suffix.dropLast()
+        var lookup = PromptLookup()
+        guard lookup.propose(history: history, anchor: anchor) == copy,
+              lookup.propose(history: history, anchor: anchor + 1) == nil else {
+            throw CheckFailure("Prompt lookup returned an incorrect continuation")
+        }
+        lookup.rejected(at: history.count)
+        guard lookup.propose(history: history, anchor: anchor) == nil else {
+            throw CheckFailure("Rejected prompt lookup was reused immediately")
+        }
+        history.append(anchor)
+        history += copy + suffix.dropLast()
+        guard lookup.propose(history: history, anchor: anchor) == copy else {
+            throw CheckFailure("Prompt lookup failed to resume after a new verified span")
+        }
+        var overlap = PromptLookup()
+        let repeated = [Int32](repeating: 7, count: n + width)
+        guard overlap.propose(history: Array(repeated.dropLast()), anchor: 7) == nil,
+              overlap.propose(history: repeated, anchor: 7) == Array(repeated.prefix(width)) else {
+            throw CheckFailure("Overlapping prompt lookup crossed the verified boundary")
+        }
+        print("[TEST] Prompt lookup, overlap, rejection and recovery: PASS")
+    }
 
     // Both packed and raw tiles, including zeros, sign bits, full mantissas,
     // exponent boundaries, partial batches, and both result types.

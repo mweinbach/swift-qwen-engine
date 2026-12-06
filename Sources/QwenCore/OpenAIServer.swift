@@ -1221,6 +1221,11 @@ public final class OpenAIServer: @unchecked Sendable {
             out["qwen_engine_metrics"] = [
                 "decode_tok_per_sec": round(res.metrics.decodeTokPerSec * 10) / 10,
                 "dflash2_al": round(res.metrics.acceptanceLength * 100) / 100,
+                "dflash2_model_drafts": res.metrics.decodeWork.modelDrafts,
+                "prompt_lookup_steps": res.metrics.decodeWork.lookupSteps,
+                "prompt_lookup_proposed": res.metrics.decodeWork.lookupProposals,
+                "target_only_steps": res.metrics.decodeWork.targetOnlySteps,
+                "prompt_lookup_accepted": res.metrics.decodeWork.acceptedFromLookup,
                 "ttft_ms": round(res.metrics.ttftMs * 10) / 10,
             ]
         }

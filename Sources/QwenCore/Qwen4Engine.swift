@@ -84,7 +84,8 @@ public struct GenerationMetrics: Sendable {
         dflashSteps > 0 ? Double(dflashAcceptedTokens) / Double(dflashSteps) : 0
     }
     public var avgDraftMs: Double {
-        dflashSteps > 0 ? dflashDraftTotalMs / Double(dflashSteps) : 0
+        let drafts = decodeWork.modelDrafts
+        return drafts > 0 ? dflashDraftTotalMs / Double(drafts) : 0
     }
     public var avgVerifyMs: Double {
         dflashSteps > 0 ? dflashVerifyTotalMs / Double(dflashSteps) : 0
@@ -831,6 +832,7 @@ public final class Qwen4Engine: @unchecked Sendable {
         var metrics = GenerationMetrics()
         metrics.promptTokens = promptTokens.count
         metrics.usedDFlash2 = useDF
+        metrics.decodeWork.speculative = useDF
 
         let tStart = DispatchTime.now().uptimeNanoseconds
 
@@ -980,13 +982,15 @@ public final class Qwen4Engine: @unchecked Sendable {
             return (fullReasoning, fullAnswer, metrics)
         }
 
-        var shortVerifications = 0, ungroupedVerifications = 0, verifiedPositions = 0
+        var ungroupedVerifications = 0
         // ---- 2. Decode Loop ----
         if useDF, let df = dflash {
             // === DFlash2 Parallel Block-Diffusion Speculative Decode (width 8 = 1 anchor + 7 proposals) ===
             let isGreedy = config.temperature <= 1e-5 && config.presencePenalty == 0.0 && config.repetitionPenalty == 1.0
 
             let adaptive = device.info.isRTXSparkN1X && isGreedy
+            let lookupEnabled = adaptive && ProcessInfo.processInfo.environment["QWEN_PROMPT_LOOKUP"] != "0"
+            var lookup = PromptLookup()
             // The measured cost of checking eight positions exceeds the four-position
             // pass by more than 10%. Avoid truncating a promising draft on a close call.
             let threshold = Float(ProcessInfo.processInfo.environment["QWEN_DRAFT_GAIN"] ?? "") ?? 0.1
@@ -994,27 +998,39 @@ public final class Qwen4Engine: @unchecked Sendable {
                 let remaining = min(config.maxNewTokens - metrics.generatedTokens, state.maxSeqLen - state.seqLen - 1)
                 if remaining <= 0 { metrics.stopReason = "length"; break }
 
-                // A. Draft 7 parallel tokens from anchor `currentToken` at position `state.seqLen`
-                let draft = try df.draftBlock(
-                    anchorToken: currentToken,
-                    anchorPos: state.seqLen,
-                    targetWeights: weights,
-                    kernels: kernels,
-                    cublas: cublas,
-                    stream: stream,
-                    temperature: isGreedy ? 0.0 : config.temperature,
-                    rng: &rng
-                )
-                metrics.dflashDraftTotalMs += draft.draftMs
+                // A. Use an earlier continuation only for greedy verification.
+                // Sampling needs the drafter's full candidate distributions.
+                let reused = lookupEnabled && remaining > 1
+                    ? lookup.propose(history: forwardedTokens, anchor: currentToken) : nil
+                let draft: DFlash2DraftResult?
+                let proposals: [Int32]
+                if let reused {
+                    draft = nil
+                    proposals = reused
+                } else if lookupEnabled && remaining == 1 {
+                    // Only the bonus token fits. There is no proposal to check.
+                    draft = nil
+                    proposals = []
+                    metrics.decodeWork.targetOnlySteps += 1
+                } else {
+                    let result = try df.draftBlock(
+                        anchorToken: currentToken, anchorPos: state.seqLen,
+                        targetWeights: weights, kernels: kernels, cublas: cublas,
+                        stream: stream, temperature: isGreedy ? 0.0 : config.temperature, rng: &rng
+                    )
+                    metrics.dflashDraftTotalMs += result.draftMs
+                    draft = result
+                    proposals = result.draftTokens
+                }
 
-                // Verification of eight tokens costs more expert reads than
-                // four. Use the shorter prefix when the expected gain is small.
-                let preferred = adaptive && draft.expectedTailGain < threshold ? 4 : DFlash2Model.blockSize
-                let width = min(preferred, remaining)
-                verifiedPositions += width
-                if width == 4 { shortVerifications += 1 }
+                // A copied span has a complete continuation. For a neural
+                // draft, avoid costly extra expert reads on a low-confidence tail.
+                let short = adaptive && (draft.map { $0.expectedTailGain < threshold } ?? false)
+                let width = min(short ? 4 : DFlash2Model.blockSize, remaining)
+                metrics.decodeWork.verifiedPositions += width
+                if width == 4 { metrics.decodeWork.shortVerifications += 1 }
                 if width == 1 { ungroupedVerifications += 1 }
-                let verifyBlock = [currentToken] + draft.draftTokens.prefix(width - 1)
+                let verifyBlock = [currentToken] + proposals.prefix(width - 1)
 
                 let savedNgramCtx = ngram.saveContext()
                 let tVer0 = DispatchTime.now().uptimeNanoseconds
@@ -1040,7 +1056,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                     var matchedAll = true
                     for i in 0..<(width - 1) {
                         let targetPred = Int32(argPtr[i])
-                        if targetPred == draft.draftTokens[i] {
+                        if targetPred == proposals[i] {
                             acceptedProposals += 1
                         } else {
                             nextAnchor = targetPred
@@ -1052,7 +1068,8 @@ public final class Qwen4Engine: @unchecked Sendable {
                         nextAnchor = Int32(argPtr[width - 1])
                     }
                 } else {
-                    // Lossless Speculative Rejection Sampling over full vocab distribution!
+                    // Only the learned draft supplies a sampling distribution.
+                    guard let draft else { preconditionFailure("Missing speculative sampling distribution") }
                     try state.logits.copyToHostAsync(state.hostLogits.rawPtr, bytes: width * weights.config.vocabSize * 4, on: stream)
                     try stream.synchronize()
 
@@ -1064,7 +1081,7 @@ public final class Qwen4Engine: @unchecked Sendable {
                     for i in 0..<(width - 1) {
                         let rowPtr = logitsBase.advanced(by: i * vocab)
                         let pTarget = computeTargetDistribution(rowPtr: rowPtr, vocab: vocab, config: config, seenCounts: localSeen)
-                        let proposed = draft.draftTokens[i]
+                        let proposed = proposals[i]
 
                         // Lookup q(proposed) in candidate set
                         var qVal: Float = 0.0
@@ -1093,7 +1110,14 @@ public final class Qwen4Engine: @unchecked Sendable {
                     }
                 }
 
-                // C. Single-kernel fused commit of `committed = acceptedProposals + 1` tokens (~0.08 ms!)
+                if reused != nil {
+                    metrics.decodeWork.lookupSteps += 1
+                    metrics.decodeWork.lookupProposals += width - 1
+                    metrics.decodeWork.acceptedFromLookup += acceptedProposals
+                    if acceptedProposals < width - 1 { lookup.rejected(at: state.seqLen) }
+                }
+                // Always advance both the target state and draft context, even
+                // on a lookup hit. The next neural draft may follow immediately.
                 let committed = acceptedProposals + 1
                 try state.commitVerifySnapshotsFused(acceptedCount: committed, kernels: kernels, stream: stream)
                 ngram.commitVerifiedContext(savedPrev: savedNgramCtx, blockTokens: verifyBlock, committedCount: committed)
@@ -1102,19 +1126,21 @@ public final class Qwen4Engine: @unchecked Sendable {
                     startPos: state.seqLen, count: committed,
                     kernels: kernels, cublas: cublas, stream: stream
                 )
-                // No explicit synchronize needed here — next step's draftBlock runs on the same ordered stream!
+                // The next draft or verification uses this same ordered stream.
 
                 let tVer1 = DispatchTime.now().uptimeNanoseconds
                 metrics.dflashVerifyTotalMs += Double(tVer1 &- tVer0) / 1_000_000.0
                 metrics.dflashSteps += 1
                 metrics.dflashAcceptedTokens += committed
+                metrics.decodeWork.steps = metrics.dflashSteps
+                metrics.decodeWork.acceptedProposals += acceptedProposals
                 state.seqLen += committed
                 forwardedTokens.append(contentsOf: verifyBlock[0..<committed])
 
                 // D. Emit accepted proposals + bonus/resampled token
                 var keepGoing = true
                 for i in 0..<acceptedProposals {
-                    if !emitToken(draft.draftTokens[i]) {
+                    if !emitToken(proposals[i]) {
                         keepGoing = false
                         break
                     }
@@ -1160,11 +1186,10 @@ public final class Qwen4Engine: @unchecked Sendable {
         let steps = useDF ? metrics.dflashSteps : max(0, state.seqLen - promptTokens.count)
         let readsPerToken = weights.config.numLayers * weights.config.numExpertsPerTok
         let reads = useDF ? try readRoutedExperts() + ungroupedVerifications * readsPerToken : steps * readsPerToken
-        metrics.decodeWork = DecodeWork(steps: steps, sequences: steps, expertReads: reads,
-                                        outputTokens: max(0, metrics.generatedTokens - 1), speculative: useDF)
-        metrics.decodeWork.shortVerifications = shortVerifications
-        metrics.decodeWork.verifiedPositions = verifiedPositions
-        metrics.decodeWork.acceptedProposals = metrics.dflashAcceptedTokens - metrics.dflashSteps
+        metrics.decodeWork.steps = steps
+        metrics.decodeWork.sequences = steps
+        metrics.decodeWork.expertReads = reads
+        metrics.decodeWork.outputTokens = max(0, metrics.generatedTokens - 1)
         try recordHeadCounts(into: &metrics.decodeWork)
 
         // Capture full end-of-turn state for instant multi-turn prefix reuse (`previous_response_id` / chat history)

@@ -12,6 +12,11 @@ public struct DecodeWork: Sendable {
     /// Counts the anchor and all positions checked, including discarded proposals.
     public internal(set) var verifiedPositions = 0
     public internal(set) var acceptedProposals = 0
+    public internal(set) var lookupSteps = 0
+    public internal(set) var lookupProposals = 0
+    public internal(set) var acceptedFromLookup = 0
+    public internal(set) var targetOnlySteps = 0
+    public var modelDrafts: Int { speculative ? steps - lookupSteps - targetOnlySteps : 0 }
     public internal(set) var indexedTargetSteps = 0
     public internal(set) var targetRows = 0
     public internal(set) var indexedDraftSteps = 0
@@ -105,27 +110,35 @@ extension Qwen4Engine {
         // Ordinary decode reads and writes each sequence's recurrent state.
         // Verification reads it once more before replaying the accepted prefix.
         let passes = work.speculative ? 3 : 2
-        var draft = 0
+        var draftBytes = 0.0
         if work.speculative, let df = dflash {
             // The lattice uses one anchor, k predecessors for subsequent
             // slots and k successors per slot. Charge each logical row once
             // per slot. The context pass rereads the K,V slices of QKV.
-            draft = Int(df.totalWeightBytes) - df.predCodebook.byteCount - df.succCodebook.byteCount
+            var draft = Int(df.totalWeightBytes) - df.predCodebook.byteCount - df.succCodebook.byteCount
             let candidateRows = 1 + (2 * DFlash2Model.numProposals - 1) * DFlash2Model.selectorTopK
             draft += candidateRows * DFlash2Model.selectorRank * 2
-            draft += df.layers.count * 512 * cfg.hiddenSize * 2
+            let kvBytes = df.layers.count * 512 * cfg.hiddenSize * 2
+            draft += kvBytes
             draft += weights.lmHead.byteCount
             if !originalBF16 {
                 for w in df.decodeMatrices + [weights.lmHead] {
                     draft -= w.byteCount - kernels.decodeBytesRead(w)
                 }
             }
+            // A lookup bypasses the draft transformer and its vocabulary
+            // projection. We still project the target taps and update all
+            // five draft KV rings so the next neural draft has full context.
+            let context = (originalBF16 ? df.fc.byteCount : kernels.decodeBytesRead(df.fc))
+                + df.hiddenNorm.byteCount + kvBytes + df.layers.reduce(0) { $0 + $1.kNorm.byteCount }
+            let skipped = work.lookupSteps + work.targetOnlySteps
+            draftBytes = (Double(draft) * Double(work.modelDrafts) + Double(context) * Double(skipped)) / steps
         }
         return DecodeRoofline(
             peakGBs: bandwidth, targetBytes: target,
             expertBytes: Double(expert) * Double(work.expertReads) / steps,
             recurrentBytes: Double(recurrent * passes) * Double(work.sequences) / steps,
-            draftBytes: Double(draft) + headAdjustment(indexed: work.indexedDraftSteps, rows: work.draftRows),
+            draftBytes: draftBytes + headAdjustment(indexed: work.indexedDraftSteps, rows: work.draftRows),
             expertsPerLayer: Double(work.expertReads) / (steps * Double(cfg.numLayers)),
             outputPerStep: Double(work.outputTokens) / steps
         )
