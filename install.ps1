@@ -227,12 +227,17 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 # Helper: Locate Swift runtime DLLs so installed binaries run standalone
 function Copy-SwiftRuntimeDlls([string]$DestDir) {
-    $runtimeRoot = Join-Path $env:LOCALAPPDATA "Programs\Swift\Runtimes"
     $dllDirs = @()
-    if (Test-Path $runtimeRoot) {
-        $dllDirs = Get-ChildItem -Path $runtimeRoot -Directory | Sort-Object Name -Descending | ForEach-Object {
-            Join-Path $_.FullName "usr\bin"
-        } | Where-Object { Test-Path $_ }
+    foreach ($runtimeRoot in @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Swift\Runtimes"),
+        "C:\Program Files\Swift\Runtimes"
+    )) {
+        if (Test-Path $runtimeRoot) {
+            $found = Get-ChildItem -Path $runtimeRoot -Directory | Sort-Object Name -Descending | ForEach-Object {
+                Join-Path $_.FullName "usr\bin"
+            } | Where-Object { Test-Path $_ }
+            if ($found) { $dllDirs += $found }
+        }
     }
     if ($dllDirs.Count -eq 0) {
         $swiftCmd = Get-Command swift.exe -ErrorAction SilentlyContinue

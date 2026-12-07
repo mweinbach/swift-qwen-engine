@@ -21,7 +21,9 @@ param(
 
     [switch]$SkipBuild,
 
-    [switch]$WithStudio
+    [switch]$WithStudio,
+
+    [switch]$RequireExe
 )
 
 Set-StrictMode -Version Latest
@@ -103,18 +105,33 @@ try {
     }
 
     # Bundle Swift runtime DLLs for standalone execution without requiring Swift installed
-    $runtimeRoot = Join-Path $env:LOCALAPPDATA "Programs\Swift\Runtimes"
+    $runtimeCandidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Swift\Runtimes"),
+        "C:\Program Files\Swift\Runtimes"
+    )
     $dllSrc = $null
-    if (Test-Path $runtimeRoot) {
-        $dllSrc = Get-ChildItem -Path $runtimeRoot -Directory | Sort-Object Name -Descending | ForEach-Object {
-            Join-Path $_.FullName "usr\bin"
-        } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    foreach ($runtimeRoot in $runtimeCandidates) {
+        if (Test-Path $runtimeRoot) {
+            $dllSrc = Get-ChildItem -Path $runtimeRoot -Directory | Sort-Object Name -Descending | ForEach-Object {
+                Join-Path $_.FullName "usr\bin"
+            } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($dllSrc) { break }
+        }
+    }
+    if (-not $dllSrc) {
+        $swiftCmd = Get-Command swift.exe -ErrorAction SilentlyContinue
+        if ($swiftCmd) {
+            $tBin = Split-Path -Parent $swiftCmd.Source
+            if (Test-Path (Join-Path $tBin "swiftCore.dll")) { $dllSrc = $tBin }
+        }
     }
     if ($dllSrc) {
         Get-ChildItem -Path $dllSrc -Filter "*.dll" | ForEach-Object {
             Copy-Item $_.FullName (Join-Path $stageDir $_.Name) -Force
         }
         Write-Host "[OK] Bundled Swift runtime DLLs from $dllSrc" -ForegroundColor Green
+    } else {
+        Write-Warning "Could not locate Swift runtime DLL directory!"
     }
 
     $zipPath = Join-Path $OutDir "$bundleName.zip"
@@ -123,22 +140,32 @@ try {
     Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
     Write-Host "[OK] Created $zipPath ($([math]::Round((Get-Item $zipPath).Length / 1MB, 1)) MiB)" -ForegroundColor Green
 
-    # Optional Inno Setup native .exe wizard installer
+    # Inno Setup native .exe wizard installer
     $isccPath = $null
     $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
     if ($isccCmd) {
         $isccPath = $isccCmd.Source
     } else {
-        foreach ($p in @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+        foreach ($p in @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+        )) {
             if (Test-Path $p) { $isccPath = $p; break }
         }
     }
     if ($isccPath) {
-        Write-Host "[*] Building Inno Setup GUI installer (.exe)..." -ForegroundColor Cyan
+        Write-Host "[*] Building Inno Setup GUI installer (.exe) with $isccPath..." -ForegroundColor Cyan
         & $isccPath "/DAppVersion=$Version" "/DTargetProfile=$Profile" "/DStageDir=$stageDir" "/DOutDir=$OutDir" (Join-Path $PSScriptRoot "windows-setup.iss")
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit $LASTEXITCODE" }
-        Write-Host "[OK] Inno Setup installer created in $OutDir" -ForegroundColor Green
+        $builtExes = Get-ChildItem -Path $OutDir -Filter "Qwen4Engine-Setup-*.exe" | Sort-Object LastWriteTime -Descending
+        foreach ($e in $builtExes | Select-Object -First 1) {
+            Write-Host "[OK] Created $($e.FullName) ($([math]::Round($e.Length / 1MB, 1)) MiB)" -ForegroundColor Green
+        }
     } else {
+        if ($RequireExe) {
+            throw "Inno Setup (ISCC.exe) is required when -RequireExe is specified. Install via: winget install -e --id JRSoftware.InnoSetup"
+        }
         Write-Host "[INFO] Inno Setup (iscc) not installed; portable ZIP + script installers created in $OutDir." -ForegroundColor DarkGray
     }
 } finally {

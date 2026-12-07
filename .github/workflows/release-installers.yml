@@ -18,33 +18,90 @@ on:
 permissions:
   contents: write
 
+env:
+  SWIFT_VERSION: "6.4.2"
+
 jobs:
   windows-x64-rtx5090:
-    name: Windows x64 — RTX 5090 (sm_120a)
+    name: Windows x64 — RTX 5090 (sm_120a) .exe & .zip
     runs-on: windows-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Swift 6.4 toolchain (x64)
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "6.4"
+      - name: Install Swift 6.4.2 (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = Join-Path $env:TEMP "swift-${{ env.SWIFT_VERSION }}-windows10.exe"
+          $url = "https://download.swift.org/swift-${{ env.SWIFT_VERSION }}-release/windows10/swift-${{ env.SWIFT_VERSION }}-RELEASE/swift-${{ env.SWIFT_VERSION }}-RELEASE-windows10.exe"
+          Write-Host "Downloading $url ..."
+          curl.exe -fL --retry 3 -o $installer $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Swift installer" }
+          $p = Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Swift installer failed with exit code $($p.ExitCode)" }
+          Remove-Item -Force $installer -ErrorAction SilentlyContinue
 
-      - name: Fetch swift-rune (optional Qwen Studio)
+          foreach ($root in @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Swift"),
+            "C:\Program Files\Swift"
+          )) {
+            if (Test-Path $root) {
+              Get-ChildItem -Path $root -Recurse -Filter "swift.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+                $dir = $_.DirectoryName
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                $env:PATH = "$dir;$env:PATH"
+              }
+              Get-ChildItem -Path (Join-Path $root "Runtimes") -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $bin = Join-Path $_.FullName "usr\bin"
+                if (Test-Path $bin) {
+                  Add-Content -Path $env:GITHUB_PATH -Value $bin
+                  $env:PATH = "$bin;$env:PATH"
+                }
+              }
+            }
+          }
+          swift --version
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $found = $null
+          foreach ($p in @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )) {
+            if (Test-Path $p) { $found = $p; break }
+          }
+          if (-not $found) {
+            $isSetup = Join-Path $env:TEMP "innosetup-6.7.3.exe"
+            curl.exe -fL --retry 3 -o $isSetup "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Inno Setup" }
+            Start-Process -FilePath $isSetup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+            Remove-Item -Force $isSetup -ErrorAction SilentlyContinue
+          }
+
+      - name: Fetch swift-rune (Qwen Studio desktop UI)
         if: ${{ inputs.with_studio != false }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path Vendor | Out-Null
           git clone --depth 1 https://github.com/mweinbach/swift-rune.git Vendor/swift-rune
           .\installers\apply-swift-rune-windows-patches.ps1 -RuneDir Vendor\swift-rune
 
-      - name: Build & Package Windows x64 RTX 5090 Installer
+      - name: Build & Package Windows x64 RTX 5090 (.zip + .exe)
         shell: pwsh
         run: |
-          $ver = if ("${{ github.ref_name }}" -match "^v(.+)$") { $Matches[1] } else { "${{ inputs.version || '1.0.0' }}" }
-          $args = @("-Profile", "rtx5090-x64", "-Version", $ver)
-          if ("${{ inputs.with_studio }}" -ne "false") { $args += "-WithStudio" }
-          .\installers\package-release.ps1 @args
+          $ErrorActionPreference = "Stop"
+          $refName = "${{ github.ref_name }}"
+          $ver = if ($refName -match "^v(.+)$") { $Matches[1] } else { "${{ inputs.version || '1.0.0' }}" }
+          $pkgArgs = @("-Profile", "rtx5090-x64", "-Version", $ver, "-RequireExe")
+          if ("${{ inputs.with_studio }}" -ne "false") { $pkgArgs += "-WithStudio" }
+          .\installers\package-release.ps1 @pkgArgs
+          Get-ChildItem dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -54,31 +111,85 @@ jobs:
             dist/Qwen4Engine-Setup-Windows-x64-RTX5090-*.exe
 
   windows-arm64-rtx-spark:
-    name: Windows ARM64 — RTX Spark N1X (sm_121a)
+    name: Windows ARM64 — RTX Spark N1X (sm_121a) .exe & .zip
     runs-on: windows-11-arm
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Swift 6.4 toolchain (ARM64)
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "6.4"
+      - name: Install Swift 6.4.2 (Windows ARM64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = Join-Path $env:TEMP "swift-${{ env.SWIFT_VERSION }}-windows10-arm64.exe"
+          $url = "https://download.swift.org/swift-${{ env.SWIFT_VERSION }}-release/windows10-arm64/swift-${{ env.SWIFT_VERSION }}-RELEASE/swift-${{ env.SWIFT_VERSION }}-RELEASE-windows10-arm64.exe"
+          Write-Host "Downloading $url ..."
+          curl.exe -fL --retry 3 -o $installer $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Swift ARM64 installer" }
+          $p = Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Swift ARM64 installer failed with exit code $($p.ExitCode)" }
+          Remove-Item -Force $installer -ErrorAction SilentlyContinue
 
-      - name: Fetch swift-rune (optional Qwen Studio)
+          foreach ($root in @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Swift"),
+            "C:\Program Files\Swift"
+          )) {
+            if (Test-Path $root) {
+              Get-ChildItem -Path $root -Recurse -Filter "swift.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+                $dir = $_.DirectoryName
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                $env:PATH = "$dir;$env:PATH"
+              }
+              Get-ChildItem -Path (Join-Path $root "Runtimes") -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $bin = Join-Path $_.FullName "usr\bin"
+                if (Test-Path $bin) {
+                  Add-Content -Path $env:GITHUB_PATH -Value $bin
+                  $env:PATH = "$bin;$env:PATH"
+                }
+              }
+            }
+          }
+          swift --version
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $found = $null
+          foreach ($p in @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )) {
+            if (Test-Path $p) { $found = $p; break }
+          }
+          if (-not $found) {
+            $isSetup = Join-Path $env:TEMP "innosetup-6.7.3.exe"
+            curl.exe -fL --retry 3 -o $isSetup "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Inno Setup" }
+            Start-Process -FilePath $isSetup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+            Remove-Item -Force $isSetup -ErrorAction SilentlyContinue
+          }
+
+      - name: Fetch swift-rune (Qwen Studio desktop UI)
         if: ${{ inputs.with_studio != false }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path Vendor | Out-Null
           git clone --depth 1 https://github.com/mweinbach/swift-rune.git Vendor/swift-rune
           .\installers\apply-swift-rune-windows-patches.ps1 -RuneDir Vendor\swift-rune
 
-      - name: Build & Package Windows ARM64 RTX Spark Installer
+      - name: Build & Package Windows ARM64 RTX Spark (.zip + .exe)
         shell: pwsh
         run: |
-          $ver = if ("${{ github.ref_name }}" -match "^v(.+)$") { $Matches[1] } else { "${{ inputs.version || '1.0.0' }}" }
-          $args = @("-Profile", "rtx-spark-arm64", "-Version", $ver)
-          if ("${{ inputs.with_studio }}" -ne "false") { $args += "-WithStudio" }
-          .\installers\package-release.ps1 @args
+          $ErrorActionPreference = "Stop"
+          $refName = "${{ github.ref_name }}"
+          $ver = if ($refName -match "^v(.+)$") { $Matches[1] } else { "${{ inputs.version || '1.0.0' }}" }
+          $pkgArgs = @("-Profile", "rtx-spark-arm64", "-Version", $ver, "-RequireExe")
+          if ("${{ inputs.with_studio }}" -ne "false") { $pkgArgs += "-WithStudio" }
+          .\installers\package-release.ps1 @pkgArgs
+          Get-ChildItem dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -88,13 +199,19 @@ jobs:
             dist/Qwen4Engine-Setup-Windows-ARM64-RTX-Spark-*.exe
 
   linux-x64-rtx5090:
-    name: Linux x64 — RTX 5090 (sm_120a)
+    name: Linux x64 — RTX 5090 (sm_120a) .tar.gz
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "6.4"
+      - name: Install Swift 6.4.2 (Ubuntu 24.04 x86_64)
+        run: |
+          set -euo pipefail
+          URL="https://download.swift.org/swift-${SWIFT_VERSION}-release/ubuntu2404/swift-${SWIFT_VERSION}-RELEASE/swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04.tar.gz"
+          curl -fL --retry 3 -o /tmp/swift.tar.gz "$URL"
+          mkdir -p /tmp/swift
+          tar -xzf /tmp/swift.tar.gz -C /tmp/swift --strip-components=1
+          echo "/tmp/swift/usr/bin" >> "$GITHUB_PATH"
+          /tmp/swift/usr/bin/swift --version
       - name: Build & Package Linux x64 RTX 5090 Tarball
         run: bash ./installers/package-release.sh --profile rtx5090-x64
       - uses: actions/upload-artifact@v4
@@ -103,13 +220,19 @@ jobs:
           path: dist/qwen-engine-linux-x64-rtx5090.tar.gz
 
   linux-arm64-dgx-spark:
-    name: Linux aarch64 — DGX Spark GB10 (sm_121a)
+    name: Linux aarch64 — DGX Spark GB10 (sm_121a) .tar.gz
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "6.4"
+      - name: Install Swift 6.4.2 (Ubuntu 24.04 aarch64)
+        run: |
+          set -euo pipefail
+          URL="https://download.swift.org/swift-${SWIFT_VERSION}-release/ubuntu2404-aarch64/swift-${SWIFT_VERSION}-RELEASE/swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04-aarch64.tar.gz"
+          curl -fL --retry 3 -o /tmp/swift.tar.gz "$URL"
+          mkdir -p /tmp/swift
+          tar -xzf /tmp/swift.tar.gz -C /tmp/swift --strip-components=1
+          echo "/tmp/swift/usr/bin" >> "$GITHUB_PATH"
+          /tmp/swift/usr/bin/swift --version
       - name: Build & Package Linux aarch64 DGX Spark Tarball
         run: bash ./installers/package-release.sh --profile dgx-spark-arm64
       - uses: actions/upload-artifact@v4
@@ -126,6 +249,8 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      - name: List Release Assets
+        run: ls -lh release-assets
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
