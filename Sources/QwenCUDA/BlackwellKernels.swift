@@ -104,6 +104,20 @@ public final class BlackwellKernels: @unchecked Sendable {
     public let fnGatedDeltaNetBatchedFast: QwenFunction
     public let fnDflashStoreVRingV2: QwenFunction
 
+    // v5 Prefill-Specialized Kernels
+    public let fnQsaIndexerPrepPrefillMain: QwenFunction
+    public let fnQsaIndexerPrepPrefillTail: QwenFunction
+    public let fnQsaAttentionPrefillDenseTc: QwenFunction
+    public let fnQsaAttentionPrefillSparseTc: QwenFunction
+    public let fnMoeBuildExpertGroupsPrefill: QwenFunction
+    public let fnNvfp4MoeGateUpSiluPrefillTc: QwenFunction
+    public let fnNvfp4MoeDownPrefillTc: QwenFunction
+    public let fnHcInject4Row: QwenFunction
+    public let fnHcMixUpReducePrefillTc: QwenFunction
+    public let fnCausalConv1dSiluStridedPrefill: QwenFunction
+    public let fnCausalConv1dStateTail: QwenFunction
+    public let fnGdnChunk16FusedF16Tc: QwenFunction
+
     public init(device: CudaDevice, kernelSourcePath: String? = nil) throws {
         self.isUnifiedMemoryBlackwell = device.info.isUnifiedMemoryBlackwell
         let archCandidates: [String]
@@ -234,6 +248,19 @@ public final class BlackwellKernels: @unchecked Sendable {
         self.fnCommitGdnReplayAll30 = try getFn("commit_gdn_replay_all30")
         self.fnGatedDeltaNetBatchedFast = try getFn("gated_deltanet_batched_fast")
         self.fnDflashStoreVRingV2 = try getFn("dflash_store_v_ring_v2")
+
+        self.fnQsaIndexerPrepPrefillMain = try getFn("qsa_indexer_prep_prefill_main")
+        self.fnQsaIndexerPrepPrefillTail = try getFn("qsa_indexer_prep_prefill_tail")
+        self.fnQsaAttentionPrefillDenseTc = try getFn("qsa_attention_prefill_dense_tc")
+        self.fnQsaAttentionPrefillSparseTc = try getFn("qsa_attention_prefill_sparse_tc")
+        self.fnMoeBuildExpertGroupsPrefill = try getFn("moe_build_expert_groups_prefill")
+        self.fnNvfp4MoeGateUpSiluPrefillTc = try getFn("nvfp4_moe_gate_up_silu_prefill_tc")
+        self.fnNvfp4MoeDownPrefillTc = try getFn("nvfp4_moe_down_prefill_tc")
+        self.fnHcInject4Row = try getFn("hc_inject_4row_bf16")
+        self.fnHcMixUpReducePrefillTc = try getFn("hc_mix_up_reduce_prefill_tc")
+        self.fnCausalConv1dSiluStridedPrefill = try getFn("causal_conv1d_silu_strided_prefill")
+        self.fnCausalConv1dStateTail = try getFn("causal_conv1d_state_tail_bf16")
+        self.fnGdnChunk16FusedF16Tc = try getFn("gdn_chunk16_fused_f16tc")
     }
 
     deinit {
@@ -1117,10 +1144,25 @@ public final class BlackwellKernels: @unchecked Sendable {
     // ---- Fused Blackwell High-Bandwidth + CUDA-Graph Pos-Ptr + Multi-Slot Batched Launchers ----
 
     public func hcMixDownSiluInject(
+        cublas: CublasHandle? = nil,
         x: QwenDevicePtr, wStacked: QwenDevicePtr,
         outLow: QwenDevicePtr, outInject: QwenDevicePtr,
         kDim: Int, lowrank: Int, hasInject: Bool, invDiv: Float, t: Int, stream: CudaStream
     ) throws {
+        if t > 8, let cublas {
+            try cublas.gemmBF16NT(m: t, n: lowrank, k: kDim, a: x, w: wStacked, c: outLow, cIsF32: false)
+            try siluDiv(x: outLow, count: t * lowrank, invDiv: invDiv, stream: stream)
+            if hasInject && outInject != 0 {
+                let wInj = wStacked &+ UInt64(lowrank * kDim * 2)
+                if (kDim & 7) == 0 {
+                    try launch(fnHcInject4Row, blocks: t, threads: 256, stream: stream,
+                               args: [x, wInj, outInject, UInt64(kDim)])
+                } else {
+                    try cublas.gemmBF16NT(m: t, n: 4, k: kDim, a: x, w: wInj, c: outInject, cIsF32: true)
+                }
+            }
+            return
+        }
         let rows = lowrank + (hasInject ? 4 : 0)
         let packed = t <= 8 && kDim == 8192 ? packedPointer(wStacked, elements: rows * kDim) : 0
         try launch(fnHcMixDownSiluInject, blocks: (rows + 1) / 2, gridY: (t + 7) / 8, threads: 128, stream: stream,
@@ -1128,28 +1170,57 @@ public final class BlackwellKernels: @unchecked Sendable {
     }
 
     public func hcMixUpReduce(
+        cublas: CublasHandle? = nil,
         wUp: QwenDevicePtr, low: QwenDevicePtr, hNorm: QwenDevicePtr, out: QwenDevicePtr,
+        mixUpScratch: QwenDevicePtr = 0,
         hiddenDim: Int, hcCount: Int, t: Int, stream: CudaStream
     ) throws {
+        if t > 8 && hcCount == 4 && (hiddenDim % 64) == 0 {
+            try launch(fnHcMixUpReducePrefillTc, blocks: hiddenDim / 64, gridY: (t + 31) / 32,
+                       threads: 128, stream: stream,
+                       args: [wUp, low, hNorm, out, UInt64(hiddenDim), UInt64(t)])
+            return
+        }
+        if t > 8, let cublas, mixUpScratch != 0 {
+            try cublas.gemmBF16NT(m: t, n: hiddenDim * hcCount, k: 256, a: low, w: wUp, c: mixUpScratch, cIsF32: false)
+            try hcMixReduce(mixUp: mixUpScratch, hNorm: hNorm, out: out, hiddenDim: hiddenDim, hcCount: hcCount, t: t, stream: stream)
+            return
+        }
         let packed = t <= 8 && hiddenDim * hcCount == 8192 ? packedPointer(wUp, elements: 8192 * 256) : 0
         try launch(fnHcMixUpReduce, blocks: (hiddenDim + 3) / 4, gridY: (t + 7) / 8, threads: 128, stream: stream,
                    args: [wUp, low, hNorm, out, UInt64(hiddenDim), UInt64(hcCount), UInt64(t), packed])
     }
 
     public func moePreprojFused(
+        cublas: CublasHandle? = nil,
         wPre: QwenDevicePtr, x: QwenDevicePtr,
         routerLogits: QwenDevicePtr, sharedInter: QwenDevicePtr, sharedGateLogit: QwenDevicePtr,
+        gateUpScratch: QwenDevicePtr = 0,
         kDim: Int, t: Int, stream: CudaStream
     ) throws {
+        if t > 8, let cublas, gateUpScratch != 0 {
+            try cublas.gemmBF16NT(m: t, n: 256, k: kDim, a: x, w: wPre, c: routerLogits, cIsF32: true)
+            let wGateUp = wPre &+ UInt64(256 * kDim * 2)
+            try cublas.gemmBF16NT(m: t, n: 1024, k: kDim, a: x, w: wGateUp, c: gateUpScratch, cIsF32: false)
+            try siluMulStrided(gateUp: gateUpScratch, out: sharedInter, inter: 512, t: t, stream: stream)
+            let wSharedGate = wPre &+ UInt64(1280 * kDim * 2)
+            try bf16GemvF32(w: wSharedGate, x: x, y: sharedGateLogit, m: 1, k: kDim, t: t, stream: stream)
+            return
+        }
         let packed = t <= 8 && kDim == 2048 ? packedPointer(wPre, elements: 1281 * kDim) : 0
         try launch(fnMoePreprojFused, blocks: 385, gridY: (t + 7) / 8, threads: 64, stream: stream,
                    args: [wPre, x, routerLogits, sharedInter, sharedGateLogit, UInt64(kDim), UInt64(t), packed])
     }
 
     public func sharedDownFast(
+        cublas: CublasHandle? = nil,
         wDown: QwenDevicePtr, xInter: QwenDevicePtr, out: QwenDevicePtr,
         hiddenDim: Int, t: Int, stream: CudaStream
     ) throws {
+        if t > 8, let cublas {
+            try cublas.gemmBF16NT(m: t, n: hiddenDim, k: 512, a: xInter, w: wDown, c: out, cIsF32: false)
+            return
+        }
         let packed = t <= 8 && hiddenDim == 2048 ? packedPointer(wDown, elements: hiddenDim * 512) : 0
         try launch(fnSharedDownFast, blocks: (hiddenDim + 3) / 4, gridY: (t + 7) / 8, threads: 128, stream: stream,
                    args: [wDown, xInter, out, UInt64(hiddenDim), UInt64(t), packed])
@@ -1160,6 +1231,15 @@ public final class BlackwellKernels: @unchecked Sendable {
         weight: QwenDevicePtr, out: QwenDevicePtr,
         cDim: Int, inStride: Int, tLen: Int, kernelSize: Int, dilation: Int, stream: CudaStream
     ) throws {
+        if tLen > 8 && convSnaps == 0 && kernelSize == 4 && dilation == 1 {
+            let cBlocks = (cDim + 255) / 256
+            try launch(fnCausalConv1dSiluStridedPrefill, blocks: cBlocks, gridY: (tLen + 15) / 16,
+                       threads: 256, stream: stream,
+                       args: [x, convState, weight, out, UInt64(cDim), UInt64(inStride), UInt64(tLen)])
+            try launch(fnCausalConv1dStateTail, blocks: cBlocks, threads: 256, stream: stream,
+                       args: [x, convState, UInt64(cDim), UInt64(inStride), UInt64(tLen)])
+            return
+        }
         var xP = x; var csP = convState; var snP = convSnaps; var wP = weight; var oP = out
         var cU = UInt32(cDim); var stU = UInt32(inStride); var tU = UInt32(tLen)
         var ksU = UInt32(kernelSize); var dlU = UInt32(dilation)
@@ -1265,6 +1345,15 @@ public final class BlackwellKernels: @unchecked Sendable {
         posPtr: QwenDevicePtr, startPosImm: Int, inStride: Int, idxOffset: Int,
         tLen: Int, ropeTheta: Float, eps: Float, stream: CudaStream
     ) throws {
+        if tLen > 8 && tailSnaps == 0 && posPtr == 0 {
+            try launch(fnQsaIndexerPrepPrefillMain, blocks: tLen, threads: 128, stream: stream,
+                       args: [qkvIn, qLnW, kLnW, tailK, kCompCache, qIdxOut,
+                              UInt64(startPosImm), UInt64(inStride), UInt64(idxOffset),
+                              UInt64(ropeTheta.bitPattern), UInt64(eps.bitPattern)])
+            try launch(fnQsaIndexerPrepPrefillTail, blocks: 1, threads: 128, stream: stream,
+                       args: [qkvIn, tailK, UInt64(startPosImm), UInt64(inStride), UInt64(idxOffset), UInt64(tLen)])
+            return
+        }
         var inP = qkvIn; var qlP = qLnW; var klP = kLnW; var tkP = tailK; var tsP = tailSnaps
         var kcP = kCompCache; var qoP = qIdxOut; var ppP = posPtr
         var spU = UInt32(startPosImm); var stU = UInt32(inStride); var ioU = UInt32(idxOffset); var tU = UInt32(tLen)
@@ -1293,6 +1382,17 @@ public final class BlackwellKernels: @unchecked Sendable {
         topkGroups: QwenDevicePtr, out: QwenDevicePtr,
         posPtr: QwenDevicePtr, startPosImm: Int, t: Int, groupBudget: Int, useSparse: Bool, stream: CudaStream
     ) throws {
+        if t > 8 && posPtr == 0 {
+            let maxCompleteGroups = (startPosImm + t) / 4
+            if !useSparse || maxCompleteGroups <= groupBudget {
+                try launch(fnQsaAttentionPrefillDenseTc, blocks: 2, gridY: (t + 3) / 4, threads: 128, stream: stream,
+                           args: [q, gate, kCache, vCache, out, UInt64(startPosImm), UInt64(t)])
+            } else {
+                try launch(fnQsaAttentionPrefillSparseTc, blocks: 2, gridY: t, threads: 128, stream: stream,
+                           args: [q, gate, kCache, vCache, topkGroups, out, UInt64(startPosImm), UInt64(groupBudget)])
+            }
+            return
+        }
         var qP = q; var gP = gate; var kcP = kCache; var vcP = vCache; var tgP = topkGroups; var oP = out; var ppP = posPtr
         var spU = UInt32(startPosImm); var gbU = UInt32(groupBudget); var spF: UInt32 = useSparse ? 1 : 0
         var params: [UnsafeMutableRawPointer?] = [
@@ -1557,11 +1657,16 @@ public final class BlackwellKernels: @unchecked Sendable {
 
     // ---- v4 GB10 / RTX Spark N1X Bandwidth-Optimal Launchers ----
 
-    /// Upper bound on eight-pair tiles. The first pair for each of at most
-    /// 256 experts uses a tile, and each further tile costs eight more pairs.
+    /// Upper bound on eight-pair decode tiles.
     public static func moeTileCapacity(tokens: Int) -> Int {
         precondition((1...256).contains(tokens))
         return min(tokens * 8, 224 + tokens)
+    }
+
+    /// Upper bound on 32-pair prefill tiles (supports up to 512 tokens = 4,096 pairs).
+    public static func moePrefillTileCapacity(tokens: Int) -> Int {
+        precondition((1...512).contains(tokens))
+        return min(tokens * 8, 256 + (tokens * 8) / 32)
     }
 
     public func moeBuildExpertGroups(
@@ -1573,6 +1678,12 @@ public final class BlackwellKernels: @unchecked Sendable {
         routedExperts: QwenDevicePtr = 0,
         stream: CudaStream
     ) throws {
+        if totalPairs > 64 {
+            precondition((1...4096).contains(totalPairs) && totalPairs % 8 == 0)
+            try launch(fnMoeBuildExpertGroupsPrefill, blocks: 1, threads: 256, stream: stream,
+                       args: [expertIds, groupExpert, groupCount, groupPairs, UInt64(totalPairs), routedExperts])
+            return
+        }
         precondition((1...2048).contains(totalPairs) && totalPairs % 8 == 0)
         try launch(fnMoeBuildExpertGroups, blocks: 1, threads: 256, stream: stream,
                    args: [expertIds, groupExpert, groupCount, groupPairs, UInt64(totalPairs), routedExperts])
@@ -1585,6 +1696,13 @@ public final class BlackwellKernels: @unchecked Sendable {
         outInter: QwenDevicePtr,
         t: Int, scaleLayout: ExpertScaleLayout = .fp8, stream: CudaStream
     ) throws {
+        if t > 8 {
+            try launch(fnNvfp4MoeGateUpSiluPrefillTc, blocks: 8, gridY: Self.moePrefillTileCapacity(tokens: t),
+                       threads: 128, stream: stream,
+                       args: [x, groupExpert, groupCount, groupPairs, gateUpFp4, gateUpScales,
+                              gateUpGscale, outInter, scaleLayout.rawValue])
+            return
+        }
         try launch(fnNvfp4MoeGateUpSiluGrouped, blocks: 64, gridY: Self.moeTileCapacity(tokens: t),
                    threads: 256, stream: stream,
                    args: [x, groupExpert, groupCount, groupPairs, gateUpFp4, gateUpScales,
@@ -1601,6 +1719,16 @@ public final class BlackwellKernels: @unchecked Sendable {
         out: QwenDevicePtr,
         hiddenDim: Int, t: Int, scaleLayout: ExpertScaleLayout = .fp8, stream: CudaStream
     ) throws {
+        if t > 8 && hiddenDim == 2048 {
+            let capacity = Self.moePrefillTileCapacity(tokens: t)
+            try launch(fnNvfp4MoeDownPrefillTc, blocks: hiddenDim / 64, gridY: capacity,
+                       threads: 128, stream: stream,
+                       args: [inter, groupExpert, groupCount, groupPairs, expertWeights, downFp4,
+                              downScales, downGscale, partialOut, UInt64(hiddenDim), scaleLayout.rawValue])
+            try launch(fnMoeSumSlotsShared, blocks: (hiddenDim + 255) / 256, gridY: t, threads: 256, stream: stream,
+                       args: [partialOut, sharedOut, sharedGate, out, UInt64(hiddenDim)])
+            return
+        }
         let capacity = Self.moeTileCapacity(tokens: t)
         // Decode typically uses only a fraction of the available tiles.
         // Keep neighboring tiles together on the much larger prefill grids.
@@ -1620,23 +1748,29 @@ public final class BlackwellKernels: @unchecked Sendable {
         oRaw: QwenDevicePtr,
         zBase: QwenDevicePtr, zStride: Int, zOffset: Int,
         normW: QwenDevicePtr, out: QwenDevicePtr,
+        useChunkPrefill: Bool = true,
         tLen: Int, eps: Float, stream: CudaStream
     ) throws {
-        var qkvP = qkv; var abP = ab; var alP = aLog; var dtP = dtBias
-        var stP = state; var orP = oRaw; var tU = UInt32(tLen); var roU: UInt32 = readOnlyState ? 1 : 0
-        var p1: [UnsafeMutableRawPointer?] = [
-            withUnsafeMutablePointer(to: &qkvP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &abP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &alP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &dtP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &stP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &orP) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &tU) { UnsafeMutableRawPointer($0) },
-            withUnsafeMutablePointer(to: &roU) { UnsafeMutableRawPointer($0) },
-        ]
-        try launch(fnGatedDeltaNetSplit4Fast, grid: (32, 4, 1), block: (32, 4, 1), stream: stream, params: &p1)
+        if tLen > 8 && useChunkPrefill {
+            try launch(fnGdnChunk16FusedF16Tc, blocks: 32, gridY: 4, threads: 128, stream: stream,
+                       args: [qkv, ab, aLog, dtBias, state, oRaw, UInt64(tLen), readOnlyState ? 1 : 0])
+        } else {
+            var qkvP = qkv; var abP = ab; var alP = aLog; var dtP = dtBias
+            var stP = state; var orP = oRaw; var tU = UInt32(tLen); var roU: UInt32 = readOnlyState ? 1 : 0
+            var p1: [UnsafeMutableRawPointer?] = [
+                withUnsafeMutablePointer(to: &qkvP) { UnsafeMutableRawPointer($0) },
+                withUnsafeMutablePointer(to: &abP) { UnsafeMutableRawPointer($0) },
+                withUnsafeMutablePointer(to: &alP) { UnsafeMutableRawPointer($0) },
+                withUnsafeMutablePointer(to: &dtP) { UnsafeMutableRawPointer($0) },
+                withUnsafeMutablePointer(to: &stP) { UnsafeMutableRawPointer($0) },
+                withUnsafeMutablePointer(to: &orP) { UnsafeMutableRawPointer($0) },
+                withUnsafeMutablePointer(to: &tU) { UnsafeMutableRawPointer($0) },
+                withUnsafeMutablePointer(to: &roU) { UnsafeMutableRawPointer($0) },
+            ]
+            try launch(fnGatedDeltaNetSplit4Fast, grid: (32, 4, 1), block: (32, 4, 1), stream: stream, params: &p1)
+        }
 
-        var zP = zBase; var nwP = normW; var oP = out
+        var orP = oRaw; var zP = zBase; var nwP = normW; var oP = out
         var zsU = UInt32(zStride); var zoU = UInt32(zOffset); var ep = eps
         var p2: [UnsafeMutableRawPointer?] = [
             withUnsafeMutablePointer(to: &orP) { UnsafeMutableRawPointer($0) },

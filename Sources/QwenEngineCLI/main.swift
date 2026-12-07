@@ -1108,6 +1108,10 @@ do {
             if cfg.repeatCount > 1 { print("\n[Run \(round) of \(cfg.repeatCount)]") }
             print(try engine.profileBreakdown(t: 1, verifyMode: false))
             print(try engine.profileBreakdown(t: 8, verifyMode: true))
+            print(try engine.profileBreakdown(t: 256, verifyMode: false))
+            if engine.state.maxBatch >= 512 {
+                print(try engine.profileBreakdown(t: 512, verifyMode: false))
+            }
         }
     case "microbench":
         try runMicrobench()

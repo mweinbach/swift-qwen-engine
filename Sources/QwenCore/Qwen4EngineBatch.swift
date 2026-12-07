@@ -188,12 +188,12 @@ extension Qwen4Engine {
                 try runHyperConnectionMix(hc: lw.mlpHC, t: t, computeInject: true)
 
                 let moe = lw.moe
-                try kernels.moePreprojFused(wPre: moe.moePreProj.ptr, x: state.mixedIn.ptr, routerLogits: state.routerLogits.ptr, sharedInter: state.sharedGate.ptr, sharedGateLogit: state.sharedGateLogit.ptr, kDim: cfg.hiddenSize, t: t, stream: stream)
+                try kernels.moePreprojFused(cublas: cublas, wPre: moe.moePreProj.ptr, x: state.mixedIn.ptr, routerLogits: state.routerLogits.ptr, sharedInter: state.sharedGate.ptr, sharedGateLogit: state.sharedGateLogit.ptr, gateUpScratch: state.hcMixUp.ptr, kDim: cfg.hiddenSize, t: t, stream: stream)
                 try kernels.routerTopk8(logits: state.routerLogits.ptr, outIds: state.expertIds.ptr, outWeights: state.expertWeights.ptr, t: t, stream: stream)
-                try kernels.sharedDownFast(wDown: moe.sharedDownProj.ptr, xInter: state.sharedGate.ptr, out: state.sharedOut.ptr, hiddenDim: cfg.hiddenSize, t: t, stream: stream)
+                try kernels.sharedDownFast(cublas: cublas, wDown: moe.sharedDownProj.ptr, xInter: state.sharedGate.ptr, out: state.sharedOut.ptr, hiddenDim: cfg.hiddenSize, t: t, stream: stream)
 
                 let ep = try resolveExpertPointers(moe: moe, t: t)
-                if t >= 2 && t <= 256 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
+                if t >= 2 && t <= 512 && cfg.hiddenSize == 2048 && cfg.moeIntermediateSize == 512 && cfg.numExpertsPerTok == 8 {
                     try kernels.moeBuildExpertGroups(expertIds: state.expertIds.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, totalPairs: t * 8, stream: stream)
                     try kernels.nvfp4MoeGateUpSiluGrouped(x: state.mixedIn.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, gateUpFp4: ep.guFp4, gateUpScales: ep.guSc, gateUpGscale: ep.guGs, outInter: state.moeInter.ptr, t: t, scaleLayout: moe.scaleLayout, stream: stream)
                     try kernels.nvfp4MoeDownGrouped(inter: state.moeInter.ptr, groupExpert: state.moeGroupExpert.ptr, groupCount: state.moeGroupCount.ptr, groupPairs: state.moeGroupPairs.ptr, expertWeights: state.expertWeights.ptr, downFp4: ep.dnFp4, downScales: ep.dnSc, downGscale: ep.dnGs, partialOut: state.moeDownPartial.ptr, sharedOut: state.sharedOut.ptr, sharedGate: state.sharedGateLogit.ptr, out: state.moeOut.ptr, hiddenDim: cfg.hiddenSize, t: t, scaleLayout: moe.scaleLayout, stream: stream)
