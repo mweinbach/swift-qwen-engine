@@ -223,8 +223,60 @@ public final class Qwen4Engine: @unchecked Sendable {
         directSSD: Bool = false,
         maxResidentExpertLayers: Int? = nil,
         reserveVramGiB: Double = 2.0,
+        autoDownload: Bool = true,
+        modelRepoId: String? = nil,
+        dflashRepoId: String? = nil,
+        downloadCancellation: ModelDownloadCancellation? = nil,
+        onDownloadProgress: (@Sendable (ModelDownloadProgress) -> Void)? = nil,
         onProgress: ((Double, String) -> Void)? = nil
     ) throws {
+        // Ensure target model (and DFlash2 drafter if requested) are downloaded before allocating GPU memory
+        let targetSpec = QwenModelSpec.qwen4NVFP4.withRepo(modelRepoId)
+        let dflashSpec = QwenModelSpec.dflash2.withRepo(dflashRepoId)
+        let effectiveAutoDownload = autoDownload && QwenModelManager.autoDownloadEnabledByEnv
+
+        final class ProgressBridge: @unchecked Sendable {
+            let lock = NSLock()
+            let fn: ((Double, String) -> Void)?
+            init(_ fn: ((Double, String) -> Void)?) { self.fn = fn }
+            func report(_ p: Double, _ msg: String) {
+                guard let fn else { return }
+                lock.lock()
+                fn(p, msg)
+                lock.unlock()
+            }
+        }
+        let bridge = ProgressBridge(onProgress)
+        let forwardDownload: @Sendable (ModelDownloadProgress) -> Void = { prog in
+            if let onDownloadProgress {
+                onDownloadProgress(prog)
+            } else {
+                bridge.report(prog.fraction, prog.summaryLine)
+            }
+        }
+
+        if !QwenModelManager.isModelComplete(at: modelDir, spec: targetSpec) {
+            try QwenModelManager.ensureModel(
+                spec: targetSpec,
+                directory: modelDir,
+                autoDownload: effectiveAutoDownload,
+                cancellation: downloadCancellation,
+                onProgress: forwardDownload
+            )
+        }
+        if let dfDir = dflashDir, !dfDir.isEmpty,
+           !QwenModelManager.isModelComplete(at: dfDir, spec: dflashSpec) {
+            if effectiveAutoDownload {
+                try QwenModelManager.ensureModel(
+                    spec: dflashSpec,
+                    directory: dfDir,
+                    autoDownload: true,
+                    cancellation: downloadCancellation,
+                    onProgress: forwardDownload
+                )
+            }
+        }
+
         onProgress?(0.0, "Initializing Blackwell CUDA driver & kernels...")
         self.device = try CudaDevice(ordinal: 0)
         self.stream = try CudaStream()

@@ -186,13 +186,16 @@ private func studioTitlebar(_ s: QwenUIState, _ k: Kit, _ t: StudioTokens, inset
         navPill = navPill.child(item)
     }
 
-    // Engine state pill + Load/Unload CTA
+    // Engine state pill + Load/Download/Unload CTA
     let stateDot: Color
     let stateText: String
     switch s.loadState {
     case .unloaded:
         stateDot = t.inkMuted
-        stateText = "Standby"
+        stateText = (s.modelsCachedLocally && s.dflashCachedLocally) ? "Standby" : "Not Downloaded"
+    case .downloading(let p, _, _):
+        stateDot = t.violet
+        stateText = "Downloading \(Int((p * 100).rounded()))%"
     case .loading(let p, _):
         stateDot = t.sky
         stateText = "Loading \(Int((p * 100).rounded()))%"
@@ -215,12 +218,19 @@ private func studioTitlebar(_ s: QwenUIState, _ k: Kit, _ t: StudioTokens, inset
     let loadBtn: QEl
     switch s.loadState {
     case .unloaded, .failed:
-        loadBtn = studioPrimaryButton(t, key: "btn-load-unload", label: "Load Engine", iconSvg: QwenIcons.bolt, height: 28, px: 11) { st, _ in
+        let needsDownload = !(s.modelsCachedLocally && s.dflashCachedLocally) && s.autoDownloadModels
+        let ctaLabel = needsDownload ? "Download & Load" : "Load Engine"
+        loadBtn = studioPrimaryButton(t, key: "btn-load-unload", label: ctaLabel, iconSvg: QwenIcons.bolt, height: 28, px: 11) { st, _ in
             st.controller?.loadEngine(
                 cacheMiB: st.cacheSizeOption.rawValue,
                 directSSD: st.directSSD,
-                tapMode: st.tapMode
+                tapMode: st.tapMode,
+                autoDownload: st.autoDownloadModels
             )
+        }
+    case .downloading:
+        loadBtn = studioSecondaryButton(t, key: "btn-load-unload", label: "Pause Download", height: 28, px: 11) { st, _ in
+            st.controller?.cancelDownload()
         }
     case .loading:
         loadBtn = studioSecondaryButton(t, key: "btn-load-unload", label: "Loading…", height: 28, px: 11) { _, _ in }
@@ -1194,7 +1204,44 @@ private func chatWorkspaceView(_ s: QwenUIState, _ k: Kit, _ t: StudioTokens) ->
         .bg(t.canvas)
         .child(studioTelemetryRibbon(s, k, t))
 
-    if case let .loading(pct, msg) = s.loadState {
+    if case let .downloading(pct, msg, detail) = s.loadState {
+        let progBar: QEl = row().wFull().h(6).pill().bg(t.well).clip()
+            .child(el().wFrac(Float(max(0.02, min(1.0, pct)))).hFull().pill().bg(t.violet).animateLayout(k.motion.disclosure))
+        let dlStrip: QEl = row()
+            .wFull()
+            .px(20)
+            .pt(12)
+            .justifyCenter()
+            .child(
+                studioCard(
+                    t,
+                    key: "download-progress-card",
+                    padding: 12,
+                    radius: 12,
+                    borderColor: t.violet.alpha(0.35),
+                    col().wFull().gap(7)
+                        .child(
+                            row().wFull().itemsCenter().justifyBetween().gap(8)
+                                .child(
+                                    row().gap(8).itemsCenter().minW(0).shrink(1)
+                                        .child(Spinner<QwenUIState>().size(14).color(t.violet).build(k, key: "dl-spin"))
+                                        .child(text(msg).font(StudioFont.uiMedium).color(t.inkPrimary).singleLine().ellipsis())
+                                )
+                                .child(
+                                    row().gap(8).itemsCenter()
+                                        .child(text("\(Int((pct * 100).rounded()))%").font(StudioFont.mono).color(t.violet).noWrap())
+                                        .child(studioGhostChip(t, key: "btn-cancel-dl", label: "Pause", tint: t.rose) { st, _ in
+                                            st.controller?.cancelDownload()
+                                        })
+                                )
+                        )
+                        .child(progBar)
+                        .child(text("\(detail) · Resumable via Hugging Face").font(StudioFont.monoSmall).color(t.inkMuted).singleLine().ellipsis())
+                )
+                .maxW(840)
+            )
+        centerCol = centerCol.child(dlStrip)
+    } else if case let .loading(pct, msg) = s.loadState {
         let progBar: QEl = row().wFull().h(6).pill().bg(t.well).clip()
             .child(el().wFrac(Float(max(0.02, min(1.0, pct)))).hFull().pill().bg(t.accent).animateLayout(k.motion.disclosure))
         let loadStrip: QEl = row()
@@ -1955,6 +2002,7 @@ public func qwenControlCenterView(_ s: QwenUIState, _ cx: inout Cx<QwenUIState>)
     let stateDot: Color
     switch s.loadState {
     case .unloaded: stateDot = t.inkMuted
+    case .downloading: stateDot = t.violet
     case .loading: stateDot = t.sky
     case .ready: stateDot = s.isGenerating ? t.accent : t.emerald
     case .failed: stateDot = t.rose
@@ -2208,15 +2256,18 @@ public enum QwenControlCenterLauncher {
         modelDir: String,
         dflashDir: String,
         maxSeqLen: Int = 16_384,
-        autoLoad: Bool = false
+        autoLoad: Bool = false,
+        autoDownload: Bool = true
     ) throws {
         let controller = QwenStudioController(
             modelDir: modelDir,
             dflashDir: dflashDir,
-            maxSeqLen: maxSeqLen
+            maxSeqLen: maxSeqLen,
+            autoDownload: autoDownload
         )
         var initialState = QwenUIState(modelDir: modelDir, dflashDir: dflashDir)
         initialState.maxSeqLen = maxSeqLen
+        initialState.autoDownloadModels = autoDownload && QwenModelManager.autoDownloadEnabledByEnv
         initialState.controller = controller
 
         let app = App(

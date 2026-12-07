@@ -9,35 +9,53 @@ import QwenTokenizer
 import QwenNGram
 import QwenCore
 
-private func findDefaultDir(_ folderName: String) -> String {
-    let fm = FileManager.default
-    let cwd = fm.currentDirectoryPath
-    let home = ProcessInfo.processInfo.environment["HOME"] ?? ProcessInfo.processInfo.environment["USERPROFILE"] ?? ""
-    var candidates = [
-        (cwd as NSString).appendingPathComponent(folderName),
-    ]
-    if !home.isEmpty {
-        candidates.append((home as NSString).appendingPathComponent(folderName))
-        candidates.append(((home as NSString).appendingPathComponent("models") as NSString).appendingPathComponent(folderName))
-    }
-    #if os(Windows)
-    candidates.append("C:\\Users\\maxw6\\.t3\\projects\\qwen-engine\\\(folderName)")
-    #endif
-    for c in candidates where fm.fileExists(atPath: c) {
-        return c
-    }
-    return candidates[0]
+private func defaultModelDir() -> String {
+    QwenModelManager.resolveModelDir(spec: .qwen4NVFP4)
 }
 
-private func defaultModelDir() -> String { findDefaultDir("Qwen4-35B-A3B-NVFP4") }
-private func defaultDFlashDir() -> String { findDefaultDir("Qwen4-35B-A3B-Dflash2") }
+private func defaultDFlashDir() -> String {
+    QwenModelManager.resolveModelDir(spec: .dflash2)
+}
+
+private final class CLIDownloadPrinter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastEmitNs: UInt64 = 0
+    private var lastFilesDone: Int = -1
+    private var printedAny: Bool = false
+
+    func report(_ p: ModelDownloadProgress) {
+        lock.lock()
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsedMs = Double(now &- lastEmitNs) / 1e6
+        let force = (p.filesCompleted != lastFilesDone) || p.fraction >= 1.0 || !printedAny
+        if !force && elapsedMs < 900.0 {
+            lock.unlock()
+            return
+        }
+        lastEmitNs = now
+        lastFilesDone = p.filesCompleted
+        printedAny = true
+        lock.unlock()
+
+        let pct = Int((p.fraction * 100.0).rounded())
+        let speed = p.speedMBPerSec >= 0.1 ? String(format: " (%.1f MB/s, ETA %@)", p.speedMBPerSec, p.etaString) : ""
+        let fileNote = p.currentFile.isEmpty ? "" : " · \(p.currentFile)"
+        fputs(String(format: "[DOWNLOAD %3d%%] %@ · %@%@ · %d/%d files%@\n",
+                     pct, p.modelName, p.sizeSummary, speed, p.filesCompleted, p.filesTotal, fileNote), stderr)
+        fflush(stderr)
+    }
+}
 
 private struct CLIArgs {
     var command: String = "help"
     var modelDir: String = defaultModelDir()
     var dflashDir: String = defaultDFlashDir()
+    var modelRepoId: String? = nil
+    var dflashRepoId: String? = nil
+    var autoDownload: Bool = QwenModelManager.autoDownloadEnabledByEnv
+    var gpuOnly: Bool = false
     var useDFlash: Bool = true
-    var prompt: String = "Explain in 3 concise bullet points why NVFP4 MoE + SSD n-gram tables work well on an RTX 5090."
+    var prompt: String = "Explain in 3 concise bullet points why NVFP4 MoE + SSD n-gram tables work well on Blackwell GPUs."
     var systemPrompt: String = ""
     var effort: ReasoningEffort = .high
     var maxTokens: Int = 256
@@ -80,6 +98,16 @@ private func parseArgs(_ args: [String]) -> CLIArgs {
             if let v = nextVal() { cfg.modelDir = v }
         case "--dflash-dir", "-d":
             if let v = nextVal() { cfg.dflashDir = v }
+        case "--model-repo", "--repo":
+            if let v = nextVal() { cfg.modelRepoId = v }
+        case "--dflash-repo":
+            if let v = nextVal() { cfg.dflashRepoId = v }
+        case "--no-download":
+            cfg.autoDownload = false
+        case "--auto-download":
+            cfg.autoDownload = true
+        case "--gpu-only":
+            cfg.gpuOnly = true
         case "--no-dflash":
             cfg.useDFlash = false
         case "--dflash":
@@ -426,7 +454,20 @@ private func runSelfTest(_ cfg: CLIArgs) throws {
         }
     }
 
-    // 2. Tokenizer + Chat Encoder
+    if cfg.gpuOnly {
+        print("============================================================")
+        print("  ALL GPU SELF-TESTS PASSED! (--gpu-only)")
+        print("============================================================")
+        return
+    }
+
+    // 2. Tokenizer + Chat Encoder (auto-downloads models on demand unless --no-download)
+    let dlPrinter = CLIDownloadPrinter()
+    try QwenModelManager.ensureModel(
+        spec: QwenModelSpec.qwen4NVFP4.withRepo(cfg.modelRepoId),
+        directory: cfg.modelDir,
+        autoDownload: cfg.autoDownload
+    ) { dlPrinter.report($0) }
     let tTok0 = DispatchTime.now().uptimeNanoseconds
     let tokenizer = try Qwen4Tokenizer(modelDir: cfg.modelDir)
     let tTok1 = DispatchTime.now().uptimeNanoseconds
@@ -506,17 +547,58 @@ private func runSelfTest(_ cfg: CLIArgs) throws {
     print("============================================================")
 }
 
+private func runDownload(_ cfg: CLIArgs) throws {
+    let targetSpec = QwenModelSpec.qwen4NVFP4.withRepo(cfg.modelRepoId)
+    let dflashSpec = QwenModelSpec.dflash2.withRepo(cfg.dflashRepoId)
+    let printer = CLIDownloadPrinter()
+
+    print("============================================================")
+    print("  Qwen4 Runtime Model Downloader (Hugging Face)")
+    print("============================================================")
+    print("Target Model:  \(targetSpec.repoId) -> \(cfg.modelDir)")
+    if cfg.useDFlash {
+        print("DFlash2 Draft: \(dflashSpec.repoId) -> \(cfg.dflashDir)")
+    }
+
+    if QwenModelManager.isModelComplete(at: cfg.modelDir, spec: targetSpec) {
+        print("[OK] \(targetSpec.name) is already complete at \(cfg.modelDir)")
+    } else {
+        try QwenModelManager.ensureModel(spec: targetSpec, directory: cfg.modelDir, autoDownload: true) {
+            printer.report($0)
+        }
+        print("[OK] \(targetSpec.name) verified at \(cfg.modelDir)")
+    }
+
+    if cfg.useDFlash {
+        let dfPrinter = CLIDownloadPrinter()
+        if QwenModelManager.isModelComplete(at: cfg.dflashDir, spec: dflashSpec) {
+            print("[OK] \(dflashSpec.name) is already complete at \(cfg.dflashDir)")
+        } else {
+            try QwenModelManager.ensureModel(spec: dflashSpec, directory: cfg.dflashDir, autoDownload: true) {
+                dfPrinter.report($0)
+            }
+            print("[OK] \(dflashSpec.name) verified at \(cfg.dflashDir)")
+        }
+    }
+    print("All requested models are ready.")
+}
+
 // MARK: - Single Prompt Run
 
 private func runPrompt(_ cfg: CLIArgs) throws {
     let tLoad0 = DispatchTime.now().uptimeNanoseconds
+    let dlPrinter = CLIDownloadPrinter()
     let engine = try Qwen4Engine(
         modelDir: cfg.modelDir,
         dflashDir: cfg.useDFlash ? cfg.dflashDir : nil,
         maxSeqLen: cfg.maxSeqLen,
         ngramCacheMiB: cfg.ngramCacheMiB,
         directSSD: cfg.directSSD,
-        maxResidentExpertLayers: cfg.vramLayers
+        maxResidentExpertLayers: cfg.vramLayers,
+        autoDownload: cfg.autoDownload,
+        modelRepoId: cfg.modelRepoId,
+        dflashRepoId: cfg.dflashRepoId,
+        onDownloadProgress: { dlPrinter.report($0) }
     ) { pct, msg in
         let bar = Int(pct * 100)
         if bar == 0 || bar == 2 || bar == 4 || bar == 96 || bar == 98 || bar == 100 || bar % 20 == 0 {
@@ -635,13 +717,18 @@ private func runBench(_ cfg: CLIArgs) throws {
     print("  Qwen4-35B-A3B-NVFP4 + DFlash2 Blackwell Benchmark Suite")
     print("============================================================")
     let tLoad0 = DispatchTime.now().uptimeNanoseconds
+    let dlPrinter = CLIDownloadPrinter()
     let engine = try Qwen4Engine(
         modelDir: cfg.modelDir,
         dflashDir: cfg.useDFlash ? cfg.dflashDir : nil,
         maxSeqLen: cfg.maxSeqLen,
         ngramCacheMiB: cfg.ngramCacheMiB,
         directSSD: cfg.directSSD,
-        maxResidentExpertLayers: cfg.vramLayers
+        maxResidentExpertLayers: cfg.vramLayers,
+        autoDownload: cfg.autoDownload,
+        modelRepoId: cfg.modelRepoId,
+        dflashRepoId: cfg.dflashRepoId,
+        onDownloadProgress: { dlPrinter.report($0) }
     )
     let loadSec = Double(DispatchTime.now().uptimeNanoseconds &- tLoad0) / 1e9
     let vb = engine.vramBreakdown
@@ -770,13 +857,18 @@ private func runBenchBatch(_ cfg: CLIArgs) throws {
     print("============================================================")
     print("  Qwen4-35B-A3B-NVFP4 Multi-Slot GPU Batch Benchmark")
     print("============================================================")
+    let dlPrinter = CLIDownloadPrinter()
     let engine = try Qwen4Engine(
         modelDir: cfg.modelDir,
         dflashDir: cfg.useDFlash ? cfg.dflashDir : nil,
         maxSeqLen: min(cfg.maxSeqLen, 8192),
         ngramCacheMiB: cfg.ngramCacheMiB,
         directSSD: cfg.directSSD,
-        maxResidentExpertLayers: cfg.vramLayers
+        maxResidentExpertLayers: cfg.vramLayers,
+        autoDownload: cfg.autoDownload,
+        modelRepoId: cfg.modelRepoId,
+        dflashRepoId: cfg.dflashRepoId,
+        onDownloadProgress: { dlPrinter.report($0) }
     )
 
     reportDFlashPeak(engine)
@@ -1005,13 +1097,18 @@ private func runMicrobench() throws {
 // MARK: - Multi-Protocol API Server (OpenAI Chat + Responses + Anthropic Messages + Batched APIs)
 
 private func runServe(_ cfg: CLIArgs) throws {
+    let dlPrinter = CLIDownloadPrinter()
     let engine = try Qwen4Engine(
         modelDir: cfg.modelDir,
         dflashDir: cfg.useDFlash ? cfg.dflashDir : nil,
         maxSeqLen: cfg.maxSeqLen,
         ngramCacheMiB: cfg.ngramCacheMiB,
         directSSD: cfg.directSSD,
-        maxResidentExpertLayers: cfg.vramLayers
+        maxResidentExpertLayers: cfg.vramLayers,
+        autoDownload: cfg.autoDownload,
+        modelRepoId: cfg.modelRepoId,
+        dflashRepoId: cfg.dflashRepoId,
+        onDownloadProgress: { dlPrinter.report($0) }
     ) { pct, msg in
         fputs(String(format: "[LOAD %3d%%] %@\n", Int(pct * 100), msg), stderr)
     }
@@ -1037,17 +1134,22 @@ private func printHelp() {
 
     Commands:
       ui          Launch the Swift-Rune Blackwell Control Center desktop UI (qwen-studio)
-      selftest    Verify Blackwell PTX kernels, Tiktoken tokenizer, and SSD n-gram reads
+      download    Download and verify Qwen4-35B-A3B-NVFP4 + DFlash2 from Hugging Face
+      selftest    Verify Blackwell PTX kernels, Tiktoken tokenizer, and SSD n-gram reads (--gpu-only skips model files)
       microbench  Benchmark raw GPU memory bandwidth, BF16 linear, and NVFP4 MoE kernels
-      run         Generate a response (with optional DFlash2 speculative decoding)
+      run         Generate a response (auto-downloads models if missing)
       bench       Benchmark AR vs DFlash2 throughput, acceptance length, and greedy parity
       bench-batch Benchmark multi-slot GPU batched decode (B=1 vs B=4 vs B=8 aggregate tok/s)
       profile     Profile Blackwell kernel stages and CUDA Graph launch overhead
       serve       Start OpenAI Chat + Responses + Anthropic Messages + Batched HTTP/SSE server
 
     Common flags:
-      --model <dir>           Path to Qwen4-35B-A3B-NVFP4 directory
-      --dflash-dir <dir>      Path to Qwen4-35B-A3B-Dflash2 directory
+      --model <dir>           Path to Qwen4-35B-A3B-NVFP4 directory (auto-downloaded if missing)
+      --dflash-dir <dir>      Path to Qwen4-35B-A3B-Dflash2 directory (auto-downloaded if missing)
+      --model-repo <id>       Override target Hugging Face repo (default: RadixArk/Qwen4-35B-A3B-NVFP4)
+      --dflash-repo <id>      Override DFlash2 Hugging Face repo (default: RadixArk/Qwen4-35B-A3B-Dflash2)
+      --no-download           Disable automatic Hugging Face model downloads at runtime
+      --gpu-only              In selftest mode, verify CUDA/NVRTC Blackwell kernels without requiring model files
       --no-dflash             Disable DFlash2 speculative decoding
       --prompt <text>         User prompt
       --system <text>         Optional system prompt
@@ -1068,17 +1170,23 @@ do {
     let cfg = parseArgs(CommandLine.arguments)
     switch cfg.command {
     case "ui":
+        #if os(Windows)
+        let studioName = "qwen-studio.exe"
+        #else
+        let studioName = "qwen-studio"
+        #endif
         let exeDir = (CommandLine.arguments[0] as NSString).deletingLastPathComponent
         let parentDir = (exeDir as NSString).deletingLastPathComponent
+        let cwd = FileManager.default.currentDirectoryPath
         let candidates = [
-            (exeDir as NSString).appendingPathComponent("qwen-studio.exe"),
-            (parentDir as NSString).appendingPathComponent("release\\qwen-studio.exe"),
-            (parentDir as NSString).appendingPathComponent("debug\\qwen-studio.exe"),
-            (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(".build\\release\\qwen-studio.exe"),
-            (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(".build\\debug\\qwen-studio.exe"),
+            (exeDir as NSString).appendingPathComponent(studioName),
+            ((parentDir as NSString).appendingPathComponent("release") as NSString).appendingPathComponent(studioName),
+            ((parentDir as NSString).appendingPathComponent("debug") as NSString).appendingPathComponent(studioName),
+            (((cwd as NSString).appendingPathComponent(".build") as NSString).appendingPathComponent("release") as NSString).appendingPathComponent(studioName),
+            (((cwd as NSString).appendingPathComponent(".build") as NSString).appendingPathComponent("debug") as NSString).appendingPathComponent(studioName),
         ]
         guard let studioExe = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
-            fputs("qwen-studio.exe not found. Build it with: swift build --product qwen-studio\n", stderr)
+            fputs("\(studioName) not found. Build it with: swift build -c release --product qwen-studio\n", stderr)
             exit(1)
         }
         let p = Process()
@@ -1087,6 +1195,8 @@ do {
         try p.run()
         p.waitUntilExit()
         exit(p.terminationStatus)
+    case "download":
+        try runDownload(cfg)
     case "selftest":
         try runSelfTest(cfg)
     case "run":
@@ -1096,13 +1206,18 @@ do {
     case "bench-batch":
         try runBenchBatch(cfg)
     case "profile":
+        let dlPrinter = CLIDownloadPrinter()
         let engine = try Qwen4Engine(
             modelDir: cfg.modelDir,
-            dflashDir: cfg.dflashDir,
+            dflashDir: cfg.useDFlash ? cfg.dflashDir : nil,
             maxSeqLen: min(cfg.maxSeqLen, 8192),
             ngramCacheMiB: cfg.ngramCacheMiB,
             directSSD: cfg.directSSD,
-            maxResidentExpertLayers: cfg.vramLayers
+            maxResidentExpertLayers: cfg.vramLayers,
+            autoDownload: cfg.autoDownload,
+            modelRepoId: cfg.modelRepoId,
+            dflashRepoId: cfg.dflashRepoId,
+            onDownloadProgress: { dlPrinter.report($0) }
         )
         for round in 1...cfg.repeatCount {
             if cfg.repeatCount > 1 { print("\n[Run \(round) of \(cfg.repeatCount)]") }

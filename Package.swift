@@ -110,6 +110,7 @@ if let runePath = localSwiftRunePath {
         .executableTarget(
             name: "QwenStudioApp",
             dependencies: [
+                "QwenCore",
                 "QwenUI",
             ],
             path: "Sources/QwenStudioApp"

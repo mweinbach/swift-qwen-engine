@@ -246,6 +246,7 @@ public struct ChatSession: Sendable, Equatable {
 
 public enum EngineLoadState: Equatable, Sendable {
     case unloaded
+    case downloading(progress: Double, message: String, detail: String)
     case loading(progress: Double, message: String)
     case ready
     case failed(String)
@@ -291,9 +292,12 @@ public struct QwenUIState {
     public var chartHoverIndex: Int? = nil
     public var copiedKey: String? = nil
 
-    // Model paths
+    // Model paths & runtime auto-download status
     public var modelDir: String
     public var dflashDir: String
+    public var modelsCachedLocally: Bool = true
+    public var dflashCachedLocally: Bool = true
+    public var autoDownloadModels: Bool = QwenModelManager.autoDownloadEnabledByEnv
 
     // Engine & Server status
     public var loadState: EngineLoadState = .unloaded
@@ -391,15 +395,18 @@ public final class QwenStudioController: @unchecked Sendable {
     private var engine: Qwen4Engine?
     private var server: OpenAIServer?
     private var telemetryTimer: DispatchSourceTimer?
+    private var downloadCancellation: ModelDownloadCancellation?
     private let workQueue = DispatchQueue(label: "qwen.studio.work", qos: .userInitiated)
     private let modelDir: String
     private let dflashDir: String
     private let maxSeqLen: Int
+    private let autoDownloadDefault: Bool
 
-    public init(modelDir: String, dflashDir: String, maxSeqLen: Int = 16_384) {
+    public init(modelDir: String, dflashDir: String, maxSeqLen: Int = 16_384, autoDownload: Bool = true) {
         self.modelDir = modelDir
         self.dflashDir = dflashDir
         self.maxSeqLen = maxSeqLen
+        self.autoDownloadDefault = autoDownload && QwenModelManager.autoDownloadEnabledByEnv
     }
 
     public func attach(handle: AppHandle<QwenUIState>, autoLoad: Bool) {
@@ -409,6 +416,9 @@ public final class QwenStudioController: @unchecked Sendable {
 
         workQueue.async { [weak self] in
             guard let self else { return }
+            let targetCached = QwenModelManager.isModelComplete(at: self.modelDir, spec: .qwen4NVFP4)
+            let dflashCached = QwenModelManager.isModelComplete(at: self.dflashDir, spec: .dflash2)
+
             if let dev = try? CudaDevice(ordinal: 0) {
                 self.lock.lock()
                 self.probeDevice = dev
@@ -426,13 +436,25 @@ public final class QwenStudioController: @unchecked Sendable {
                     st.cudaDriver = info.cudaDriverString
                     st.telemetry = tel
                     st.maxSeqLen = self.maxSeqLen
+                    st.modelsCachedLocally = targetCached
+                    st.dflashCachedLocally = dflashCached
+                    st.autoDownloadModels = self.autoDownloadDefault
                     st.arBaselineTokPerSec = info.isUnifiedMemoryBlackwell ? 62.5 : 162.0
-                    st.statusBanner = "Detected \(st.shortGpuName) (SM \(info.computeCapString), \(info.smCount) SMs) — click Load Engine to start"
+                    let actionHint = (targetCached && dflashCached)
+                        ? "click Load Engine to start"
+                        : "click Download & Load to fetch models from Hugging Face"
+                    st.statusBanner = "Detected \(st.shortGpuName) (SM \(info.computeCapString), \(info.smCount) SMs) — \(actionHint)"
+                }
+            } else {
+                handle.update { st, _ in
+                    st.modelsCachedLocally = targetCached
+                    st.dflashCachedLocally = dflashCached
+                    st.autoDownloadModels = self.autoDownloadDefault
                 }
             }
             self.startTelemetryTimer()
             if autoLoad {
-                self.loadEngine(cacheMiB: 512, directSSD: false, tapMode: .nextAttnMixed)
+                self.loadEngine(cacheMiB: 512, directSSD: false, tapMode: .nextAttnMixed, autoDownload: self.autoDownloadDefault)
             }
         }
     }
@@ -464,15 +486,37 @@ public final class QwenStudioController: @unchecked Sendable {
         timer.resume()
     }
 
-    public func loadEngine(cacheMiB: Int, directSSD: Bool, tapMode: DFlashTapMode) {
+    public func cancelDownload() {
+        lock.lock()
+        let cancelToken = downloadCancellation
+        lock.unlock()
+        cancelToken?.cancel()
+    }
+
+    public func loadEngine(cacheMiB: Int, directSSD: Bool, tapMode: DFlashTapMode, autoDownload: Bool? = nil) {
         lock.lock()
         let h = self.handle
         if engine != nil { lock.unlock(); return }
+        let cancelToken = ModelDownloadCancellation()
+        self.downloadCancellation = cancelToken
+        let allowDownload = autoDownload ?? self.autoDownloadDefault
         lock.unlock()
 
+        let needDownload = !QwenModelManager.isModelComplete(at: self.modelDir, spec: .qwen4NVFP4)
+            || !QwenModelManager.isModelComplete(at: self.dflashDir, spec: .dflash2)
+
         h?.update { st, _ in
-            st.loadState = .loading(progress: 0.02, message: "Initializing Blackwell CUDA driver & NVRTC kernels...")
-            st.statusBanner = "Loading Qwen4-35B-A3B-NVFP4 + DFlash2..."
+            if needDownload && allowDownload {
+                st.loadState = .downloading(
+                    progress: 0.0,
+                    message: "Preparing Hugging Face download…",
+                    detail: "RadixArk/Qwen4-35B-A3B-NVFP4 + DFlash2"
+                )
+                st.statusBanner = "Downloading missing models from Hugging Face (resumable)…"
+            } else {
+                st.loadState = .loading(progress: 0.02, message: "Initializing Blackwell CUDA driver & NVRTC kernels...")
+                st.statusBanner = "Loading Qwen4-35B-A3B-NVFP4 + DFlash2..."
+            }
         }
 
         workQueue.async { [weak self] in
@@ -484,7 +528,19 @@ public final class QwenStudioController: @unchecked Sendable {
                     dflashDir: self.dflashDir,
                     maxSeqLen: self.maxSeqLen,
                     ngramCacheMiB: cacheMiB,
-                    directSSD: directSSD
+                    directSSD: directSSD,
+                    autoDownload: allowDownload,
+                    downloadCancellation: cancelToken,
+                    onDownloadProgress: { dl in
+                        h?.update { st, _ in
+                            st.loadState = .downloading(
+                                progress: dl.fraction,
+                                message: dl.summaryLine,
+                                detail: dl.detailLine
+                            )
+                            st.statusBanner = dl.summaryLine
+                        }
+                    }
                 ) { pct, msg in
                     h?.update { st, _ in
                         st.loadState = .loading(progress: pct, message: msg)
@@ -503,10 +559,13 @@ public final class QwenStudioController: @unchecked Sendable {
 
                 self.lock.lock()
                 self.engine = eng
+                self.downloadCancellation = nil
                 self.lock.unlock()
 
                 h?.update { st, _ in
                     st.loadState = .ready
+                    st.modelsCachedLocally = true
+                    st.dflashCachedLocally = eng.dflash != nil
                     st.gpuName = info.name
                     st.gpuComputeCap = info.computeCapString
                     st.gpuSmCount = Int(info.smCount)
@@ -527,7 +586,18 @@ public final class QwenStudioController: @unchecked Sendable {
                         st.shortGpuName, dt, vb.residentExpertLayers, vb.totalEngineGiB, maxB
                     )
                 }
+            } catch ModelDownloadError.cancelled {
+                self.lock.lock()
+                self.downloadCancellation = nil
+                self.lock.unlock()
+                h?.update { st, _ in
+                    st.loadState = .unloaded
+                    st.statusBanner = "Download paused — partial shards saved and will resume automatically"
+                }
             } catch {
+                self.lock.lock()
+                self.downloadCancellation = nil
+                self.lock.unlock()
                 h?.update { st, _ in
                     st.loadState = .failed("\(error)")
                     st.statusBanner = "Load error: \(error)"
