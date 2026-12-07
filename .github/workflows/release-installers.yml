@@ -42,6 +42,8 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Swift installer failed with exit code $($p.ExitCode)" }
           Remove-Item -Force $installer -ErrorAction SilentlyContinue
 
+          $sdkRoot = [Environment]::GetEnvironmentVariable("SDKROOT", "User")
+          if (-not $sdkRoot) { $sdkRoot = [Environment]::GetEnvironmentVariable("SDKROOT", "Machine") }
           foreach ($root in @(
             (Join-Path $env:LOCALAPPDATA "Programs\Swift"),
             "C:\Program Files\Swift"
@@ -59,8 +61,16 @@ jobs:
                   $env:PATH = "$bin;$env:PATH"
                 }
               }
+              if (-not $sdkRoot) {
+                $sdkCand = Get-ChildItem -Path (Join-Path $root "Platforms") -Recurse -Directory -Filter "Windows.sdk" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($sdkCand) { $sdkRoot = $sdkCand.FullName }
+              }
             }
           }
+          if (-not $sdkRoot) { throw "Could not locate Swift Windows.sdk (SDKROOT)" }
+          Add-Content -Path $env:GITHUB_ENV -Value "SDKROOT=$sdkRoot"
+          $env:SDKROOT = $sdkRoot
+          Write-Host "SDKROOT=$sdkRoot"
           swift --version
 
       - name: Ensure Inno Setup 6 (ISCC.exe) is installed
@@ -136,6 +146,8 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Swift ARM64 installer failed with exit code $($p.ExitCode)" }
           Remove-Item -Force $installer -ErrorAction SilentlyContinue
 
+          $sdkRoot = [Environment]::GetEnvironmentVariable("SDKROOT", "User")
+          if (-not $sdkRoot) { $sdkRoot = [Environment]::GetEnvironmentVariable("SDKROOT", "Machine") }
           foreach ($root in @(
             (Join-Path $env:LOCALAPPDATA "Programs\Swift"),
             "C:\Program Files\Swift"
@@ -153,8 +165,16 @@ jobs:
                   $env:PATH = "$bin;$env:PATH"
                 }
               }
+              if (-not $sdkRoot) {
+                $sdkCand = Get-ChildItem -Path (Join-Path $root "Platforms") -Recurse -Directory -Filter "Windows.sdk" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($sdkCand) { $sdkRoot = $sdkCand.FullName }
+              }
             }
           }
+          if (-not $sdkRoot) { throw "Could not locate Swift Windows.sdk (SDKROOT)" }
+          Add-Content -Path $env:GITHUB_ENV -Value "SDKROOT=$sdkRoot"
+          $env:SDKROOT = $sdkRoot
+          Write-Host "SDKROOT=$sdkRoot"
           swift --version
 
       - name: Ensure Inno Setup 6 (ISCC.exe) is installed
