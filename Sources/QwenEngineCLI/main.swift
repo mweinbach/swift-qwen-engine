@@ -17,6 +17,10 @@ private func defaultDFlashDir() -> String {
     QwenModelManager.resolveModelDir(spec: .dflash2)
 }
 
+private func writeStderr(_ s: String) {
+    FileHandle.standardError.write(Data(s.utf8))
+}
+
 private final class CLIDownloadPrinter: @unchecked Sendable {
     private let lock = NSLock()
     private var lastEmitNs: UInt64 = 0
@@ -40,9 +44,8 @@ private final class CLIDownloadPrinter: @unchecked Sendable {
         let pct = Int((p.fraction * 100.0).rounded())
         let speed = p.speedMBPerSec >= 0.1 ? String(format: " (%.1f MB/s, ETA %@)", p.speedMBPerSec, p.etaString) : ""
         let fileNote = p.currentFile.isEmpty ? "" : " · \(p.currentFile)"
-        fputs(String(format: "[DOWNLOAD %3d%%] %@ · %@%@ · %d/%d files%@\n",
-                     pct, p.modelName, p.sizeSummary, speed, p.filesCompleted, p.filesTotal, fileNote), stderr)
-        fflush(stderr)
+        writeStderr(String(format: "[DOWNLOAD %3d%%] %@ · %@%@ · %d/%d files%@\n",
+                           pct, p.modelName, p.sizeSummary, speed, p.filesCompleted, p.filesTotal, fileNote))
     }
 }
 
@@ -602,14 +605,14 @@ private func runPrompt(_ cfg: CLIArgs) throws {
     ) { pct, msg in
         let bar = Int(pct * 100)
         if bar == 0 || bar == 2 || bar == 4 || bar == 96 || bar == 98 || bar == 100 || bar % 20 == 0 {
-            fputs(String(format: "[LOAD %3d%%] %@\n", bar, msg), stderr)
+            writeStderr(String(format: "[LOAD %3d%%] %@\n", bar, msg))
         }
     }
     engine.tapMode = cfg.tapMode
     let loadSec = Double(DispatchTime.now().uptimeNanoseconds &- tLoad0) / 1e9
     let vb = engine.vramBreakdown
-    fputs(String(format: "[READY] Loaded in %.2fs | MoE Experts: %d/40 VRAM, %d/40 Pinned DDR5 | VRAM: %.2f GiB (NVFP4 %.2f + Dense %.2f + lm_head %.2f + DFlash2 %.2f + KV/States %.2f + Scratch %.2f + Packed %.2f) | SSD N-gram: 0.00 GiB VRAM\n",
-                 loadSec, vb.residentExpertLayers, vb.pinnedExpertLayers, vb.totalEngineGiB, vb.nvfp4ExpertsGiB, vb.bf16DenseGiB, vb.lmHeadGiB, vb.dflash2GiB, vb.kvAndStatesGiB, vb.scratchGiB, vb.decodeCacheGiB), stderr)
+    writeStderr(String(format: "[READY] Loaded in %.2fs | MoE Experts: %d/40 VRAM, %d/40 Pinned DDR5 | VRAM: %.2f GiB (NVFP4 %.2f + Dense %.2f + lm_head %.2f + DFlash2 %.2f + KV/States %.2f + Scratch %.2f + Packed %.2f) | SSD N-gram: 0.00 GiB VRAM\n",
+                       loadSec, vb.residentExpertLayers, vb.pinnedExpertLayers, vb.totalEngineGiB, vb.nvfp4ExpertsGiB, vb.bf16DenseGiB, vb.lmHeadGiB, vb.dflash2GiB, vb.kvAndStatesGiB, vb.scratchGiB, vb.decodeCacheGiB))
 
     var genCfg = GenerationConfig()
     genCfg.maxNewTokens = cfg.maxTokens
@@ -637,7 +640,7 @@ private func runPrompt(_ cfg: CLIArgs) throws {
                 printedThinkHdr = true
             }
             print(ev.reasoningDelta, terminator: "")
-            fflush(stdout)
+            fflush(nil)
         }
         if !ev.answerDelta.isEmpty {
             if printedThinkHdr && !printedAnsHdr {
@@ -645,7 +648,7 @@ private func runPrompt(_ cfg: CLIArgs) throws {
                 printedAnsHdr = true
             }
             print(ev.answerDelta, terminator: "")
-            fflush(stdout)
+            fflush(nil)
         }
     }
     print("\n")
@@ -1110,7 +1113,7 @@ private func runServe(_ cfg: CLIArgs) throws {
         dflashRepoId: cfg.dflashRepoId,
         onDownloadProgress: { dlPrinter.report($0) }
     ) { pct, msg in
-        fputs(String(format: "[LOAD %3d%%] %@\n", Int(pct * 100), msg), stderr)
+        writeStderr(String(format: "[LOAD %3d%%] %@\n", Int(pct * 100), msg))
     }
     engine.tapMode = cfg.tapMode
     let server = OpenAIServer(engine: engine, host: cfg.host, port: cfg.port)
@@ -1186,7 +1189,7 @@ do {
             (((cwd as NSString).appendingPathComponent(".build") as NSString).appendingPathComponent("debug") as NSString).appendingPathComponent(studioName),
         ]
         guard let studioExe = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
-            fputs("\(studioName) not found. Build it with: swift build -c release --product qwen-studio\n", stderr)
+            writeStderr("\(studioName) not found. Build it with: swift build -c release --product qwen-studio\n")
             exit(1)
         }
         let p = Process()
@@ -1236,6 +1239,6 @@ do {
         printHelp()
     }
 } catch {
-    fputs("ERROR: \(error)\n", stderr)
+    writeStderr("ERROR: \(error)\n")
     exit(1)
 }

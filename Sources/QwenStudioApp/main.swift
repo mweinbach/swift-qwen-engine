@@ -44,6 +44,6 @@ do {
         )
     }
 } catch {
-    fputs("Qwen Studio error: \(error)\n", stderr)
+    FileHandle.standardError.write(Data("Qwen Studio error: \(error)\n".utf8))
     exit(1)
 }

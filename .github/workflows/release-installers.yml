@@ -84,7 +84,7 @@ jobs:
           }
 
       - name: Fetch swift-rune (Qwen Studio desktop UI)
-        if: ${{ inputs.with_studio != false }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.with_studio }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -98,8 +98,14 @@ jobs:
           $ErrorActionPreference = "Stop"
           $refName = "${{ github.ref_name }}"
           $ver = if ($refName -match "^v(.+)$") { $Matches[1] } else { "${{ inputs.version || '1.0.0' }}" }
-          $pkgArgs = @("-Profile", "rtx5090-x64", "-Version", $ver, "-RequireExe")
-          if ("${{ inputs.with_studio }}" -ne "false") { $pkgArgs += "-WithStudio" }
+          $pkgArgs = @{
+            Profile    = "rtx5090-x64"
+            Version    = $ver
+            RequireExe = $true
+          }
+          if ("${{ github.event_name }}" -ne "workflow_dispatch" -or "${{ inputs.with_studio }}" -eq "true") {
+            $pkgArgs["WithStudio"] = $true
+          }
           .\installers\package-release.ps1 @pkgArgs
           Get-ChildItem dist
 
@@ -172,7 +178,7 @@ jobs:
           }
 
       - name: Fetch swift-rune (Qwen Studio desktop UI)
-        if: ${{ inputs.with_studio != false }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.with_studio }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -186,8 +192,14 @@ jobs:
           $ErrorActionPreference = "Stop"
           $refName = "${{ github.ref_name }}"
           $ver = if ($refName -match "^v(.+)$") { $Matches[1] } else { "${{ inputs.version || '1.0.0' }}" }
-          $pkgArgs = @("-Profile", "rtx-spark-arm64", "-Version", $ver, "-RequireExe")
-          if ("${{ inputs.with_studio }}" -ne "false") { $pkgArgs += "-WithStudio" }
+          $pkgArgs = @{
+            Profile    = "rtx-spark-arm64"
+            Version    = $ver
+            RequireExe = $true
+          }
+          if ("${{ github.event_name }}" -ne "workflow_dispatch" -or "${{ inputs.with_studio }}" -eq "true") {
+            $pkgArgs["WithStudio"] = $true
+          }
           .\installers\package-release.ps1 @pkgArgs
           Get-ChildItem dist
 
