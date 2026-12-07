@@ -1,12 +1,72 @@
 # Qwen4 Blackwell Swift Engine & Swift-Rune Control Center
 
-End-to-end native **Swift 6.3 / 6.4** LLM inference engine, **multi-protocol local API server** (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Streaming Tool Calls, JSON Schema Structured Outputs, Automatic Prefix Caching, and Synchronous/Asynchronous Batched APIs), and native **`swift-rune`** desktop Control Center built specifically for:
+End-to-end native **Swift 6.4** LLM inference engine, **multi-protocol local API server** (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Streaming Tool Calls, JSON Schema Structured Outputs, Automatic Prefix Caching, and Synchronous/Asynchronous Batched APIs), **automatic Hugging Face runtime model downloads**, and native **`swift-rune`** desktop Studio built specifically for:
 
-- **Target Model:** `RadixArk/Qwen4-35B-A3B-NVFP4` (40 layers, 256 routed NVFP4 experts / top-8 active, 30 Gated DeltaNet + 10 Qwen Sparse Attention layers, 4-stream Hyper-Connections, 19.07 GiB FP8 N-gram Per-Layer Embeddings)
-- **Speculative Drafter:** `RadixArk/Qwen4-35B-A3B-Dflash2` (block-8 parallel drafting, 1 anchor + 7 proposals, 5-layer target aux hidden state fusion)
+- **Target Model:** `RadixArk/Qwen4-35B-A3B-NVFP4` (40 layers, 256 routed NVFP4 experts / top-8 active, 30 Gated DeltaNet + 10 Qwen Sparse Attention layers, 4-stream Hyper-Connections, 19.07 GiB FP8 N-gram Per-Layer Embeddings — auto-downloaded at runtime)
+- **Speculative Drafter:** `RadixArk/Qwen4-35B-A3B-Dflash2` (block-8 parallel drafting, 1 anchor + 7 proposals, 5-layer target aux hidden state fusion — auto-downloaded at runtime)
 - **Supported Blackwell Hardware:**
-  - **NVIDIA RTX 5090** 32 GiB GDDR7 (`sm_120a`, 170 SMs, Windows x64)
-  - **NVIDIA RTX Spark N1X / GB10** 64–128 GiB Unified LPDDR5X (`sm_121a`, 48 SMs / 6144 cores, Windows ARM64 & Linux aarch64)
+  - **NVIDIA GeForce RTX 5090** 32 GiB GDDR7 (`sm_120a`, 170 SMs, Windows x64 & Linux x86_64)
+  - **NVIDIA RTX Spark N1X / DGX Spark GB10** 64–128 GiB Unified LPDDR5X (`sm_121a`, 48 SMs / 6,144 cores, Windows ARM64 & Linux aarch64)
+
+---
+
+## Quick Install
+
+Installers auto-detect prebuilt GitHub Release packages (or build cleanly from source with Swift 6.4), verify your Blackwell GPU (`qwen-engine selftest --gpu-only`), configure `PATH` / Start Menu shortcuts, and leave models to download automatically on first launch (or immediately with `-DownloadModels` / `--download-models`).
+
+### Windows x86_64 — NVIDIA RTX 5090 (`sm_120a`)
+
+```powershell
+# One-line PowerShell installer (add -WithStudio to also build/install Qwen4 Studio UI from source)
+irm https://raw.githubusercontent.com/mweinbach/swift-qwen-engine/main/installers/windows-x64-rtx5090/install-rtx5090-x64.ps1 | iex
+
+# Or from a local clone (or double-click installers\windows-x64-rtx5090\Install-RTX5090-x64.cmd):
+.\installers\windows-x64-rtx5090\install-rtx5090-x64.ps1 -WithStudio
+```
+
+### Windows ARM64 — NVIDIA RTX Spark N1X (`sm_121a`)
+
+```powershell
+# One-line PowerShell installer for RTX Spark N1X (Windows ARM64)
+irm https://raw.githubusercontent.com/mweinbach/swift-qwen-engine/main/installers/windows-arm64-rtx-spark/install-rtx-spark-arm64.ps1 | iex
+
+# Or from a local clone (or double-click installers\windows-arm64-rtx-spark\Install-RTX-Spark-ARM64.cmd):
+.\installers\windows-arm64-rtx-spark\install-rtx-spark-arm64.ps1 -WithStudio
+```
+
+### Linux x86_64 (RTX 5090) & Linux aarch64 (DGX Spark GB10)
+
+```bash
+# Linux x86_64 + RTX 5090 (sm_120a)
+curl -fsSL https://raw.githubusercontent.com/mweinbach/swift-qwen-engine/main/installers/linux-x64-rtx5090/install-rtx5090-linux-x64.sh | bash
+
+# Linux aarch64 + DGX Spark / GB10 (sm_121a)
+curl -fsSL https://raw.githubusercontent.com/mweinbach/swift-qwen-engine/main/installers/linux-arm64-dgx-spark/install-dgx-spark-linux-arm64.sh | bash
+```
+
+> **Packaging standalone installers:** Run `.\installers\package-release.ps1 -Profile rtx5090-x64 -WithStudio` or `-Profile rtx-spark-arm64 -WithStudio` on Windows (produces a portable `.zip` with bundled Swift runtime DLLs and an Inno Setup `.exe` via [windows-setup.iss](installers/windows-setup.iss) when `iscc` is installed), or `./installers/package-release.sh` on Linux. GitHub Actions ([release-installers.yml](.github/workflows/release-installers.yml)) builds all four hardware targets automatically on `v*` tags.
+
+---
+
+## Automatic Runtime Model Downloads
+
+You do **not** need to pre-download models or install Python/`huggingface-cli`. On first run (`qwen-engine run`, `serve`, `bench`, `profile`, or clicking **Download & Load** in `qwen-studio`), [ModelDownloader.swift](Sources/QwenCore/ModelDownloader.swift) automatically checks your local model folders and fetches any missing or partial shards from Hugging Face with:
+
+- **Parallel resumable downloads** (`curl -C -` with atomic `.part` files and exact byte-size verification — safely pause/cancel and resume anytime)
+- **Automatic disk space check** before starting (~47.5 GiB for `RadixArk/Qwen4-35B-A3B-NVFP4` + ~754 MiB for `RadixArk/Qwen4-35B-A3B-Dflash2`)
+- **Zero-config default lookup & cache order:** `--model` / `QWEN_MODEL_DIR` → `./Qwen4-35B-A3B-NVFP4` → `~/models/` → `~/` → `%LOCALAPPDATA%\QwenEngine\models` (Windows) or `~/.cache/qwen-engine/models` (Linux)
+- **Optional environment variables:** `QWEN_MODELS_DIR`, `HF_TOKEN`, `HF_ENDPOINT`, `QWEN_NO_DOWNLOAD=1`, `QWEN_DOWNLOAD_CONCURRENCY` (1–6, default 3)
+
+```powershell
+# Pre-fetch and verify both models ahead of time (optional)
+qwen-engine download
+
+# Run directly — auto-downloads on first launch, instant load thereafter
+qwen-engine run --effort high --prompt "Write a Swift binary search function."
+
+# Fail instead of downloading if weights are not already local
+qwen-engine serve --no-download
+```
 
 ---
 
@@ -20,7 +80,7 @@ End-to-end native **Swift 6.3 / 6.4** LLM inference engine, **multi-protocol loc
 | **Zero-VRAM SSD N-Gram PLE** | [`Sources/QwenNGram/SSDNGramStore.swift`](Sources/QwenNGram/SSDNGramStore.swift), [`Sources/CCudaBridge/cuda_bridge.c`](Sources/CCudaBridge/cuda_bridge.c) | Keeps the entire **19.07 GiB** FP8 n-gram table (128 shards) on NVMe SSD (**0.00 GiB VRAM**) with a precomputed FP8→BF16 LUT, single-thread Queue-Depth-64 async Win32 `OVERLAPPED` I/O (`66.6 µs/tok` cold sequential NVMe), configurable host RAM cache, optional `FILE_FLAG_NO_BUFFERING` direct 4K NVMe mode, Layer-0 overlap, and exact DFlash2 verify rollback. |
 | **Native Tokenizer & Qwen4 Tool Protocol** | [`Sources/QwenTokenizer/`](Sources/QwenTokenizer/) | Pure-Swift Tiktoken BPE (248,320 tokens) + exact `encoding_qwen4.py` chat encoder supporting `off`/`low`/`high`/`xhigh` reasoning effort, live `<think>` trace parsing, and native Qwen4 `<tool_call>` (`248058`/`248059`) XML function/parameter markup. |
 | **Multi-Protocol HTTP/1.1 + SSE Server** | [`Sources/QwenCore/OpenAIServer.swift`](Sources/QwenCore/OpenAIServer.swift) | Zero-dependency WinSock2 HTTP/1.1 + SSE server implementing **OpenAI Chat Completions** (with streaming `tool_calls` & `response_format` JSON Schema), **OpenAI Responses** (with stateful `previous_response_id` chaining & streaming `function_call`), **Anthropic Messages** (with `thinking` blocks, streaming `tool_use`, `stop_sequences`, `count_tokens`), **Synchronous GPU Batched Responses** (`/v1/responses/batch`), **OpenAI Async Batches** (`/v1/batches`), **Anthropic Async Message Batches** (`/v1/messages/batches`), and **`GET /metrics`** (JSON & Prometheus). |
-| **Swift-Rune Desktop UI** | [`Sources/QwenUI/QwenControlCenterApp.swift`](Sources/QwenUI/QwenControlCenterApp.swift) | Native desktop Control Center built with [`mweinbach/swift-rune`](https://github.com/mweinbach/swift-rune): live 1 s NVML GPU telemetry, segmented GDDR7 VRAM bar + zero-VRAM SSD N-gram indicator, DFlash2 toggle & aux tap selector, SSD N-gram controls, reasoning/sampling controls, live decode cadence chart, multi-protocol API server toggle, and streaming Markdown + collapsible `<think>` chat studio (dark & light themes). |
+| **Swift-Rune Desktop Studio** | [`Sources/QwenUI/`](Sources/QwenUI/) | Redesigned 3-workspace native Control Center built with [`mweinbach/swift-rune`](https://github.com/mweinbach/swift-rune): **Studio** (multi-chat sidebar, live `RollingText` telemetry ribbon, streaming Markdown + collapsible `<think>` traces, Copy/Regenerate, floating composer, collapsible Inspector), **Telemetry** (dynamic RTX 5090 / RTX Spark hero, `progressCircle` KPIs, interactive `LineChart`, memory map, Zero-VRAM SSD PLE & Prefix Cache controls), **API Server** (gateway toggle, endpoints directory, interactive cURL snippets), automatic runtime Hugging Face model downloads with live pause/resume progress, and Obsidian Dark / Porcelain Light themes with 4 accent palettes. |
 
 ---
 
@@ -107,7 +167,7 @@ The [raw timings, byte counts and token digests](Benchmarks/Spark-Timings.json) 
 | Batch suite, 4 requests combined | 163.5 | **165.4** | +1.2% | 210.8 | 78.5% |
 | Batch suite, 8 requests combined | 228.6 | **232.0** | +1.5% | 300.8 | 77.1% |
 
-The repeated word was selected for perfect acceptance. In the report edit, Qwen accepted 150 of 154 proposals from prompt lookup and supplied corrections. The output changed the heading and last line while preserving all eight daily entries. The 3,129-token prompt used no text reuse. Its median prefill rate changed from 1,050.8 to 1,045.7 tokens/s (−0.5%). The four- and eight-request rows give combined throughput across independent sequences.
+The repeated word was selected for perfect acceptance. In the report edit, Qwen accepted 150 of 154 proposals from prompt lookup and supplied corrections. The output changed the heading and last line while preserving all eight daily entries. With the dedicated Blackwell FP4/FP16 Tensor Core prefill kernels (`nvfp4_moe_*_prefill_tc`, `qsa_attention_prefill_*_tc`, `gdn_chunk16_fused_f16tc`), warm 3,129-token prompt prefill accelerated **2.98×** from `1,045.7` to **`3,121.2 tokens/s`** (`TTFT 1,002.5 ms`) and `T = 256` chunk forward fell **2.48×** from `218.45` to **`88.05 ms`** with zero decode regression and 100% AR/DFlash2 parity. The four- and eight-request rows give combined throughput across independent sequences.
 
 For historical context, the initial Spark engine (`413a1d2`) delivered 142.3, 128.5 and 57.9 tokens/s on the first DFlash2 runs of math, code and prose. Its outputs diverged on the long prompt. Later builds wait before reusing pinned prompt buffers and select sparse attention positions deterministically.
 
@@ -136,23 +196,22 @@ swift build -c release --product qwen-engine
 
 ## Requirements
 
-- **Windows 10/11 (x64 or ARM64)** with **Swift 6.3+** (`aarch64-unknown-windows-msvc` or `x86_64-unknown-windows-msvc`), or **Linux aarch64 / x86_64** with Swift 6.3+
+- **Windows 10/11 (x64 or ARM64)** with **Swift 6.4+** (`x86_64-unknown-windows-msvc` or `aarch64-unknown-windows-msvc`), or **Linux x86_64 / aarch64** with Swift 6.4+ (not required when installing prebuilt release binaries)
 - **NVIDIA Blackwell GPU** (`sm_120a` RTX 5090 or `sm_121a` RTX Spark N1X / DGX Spark GB10) with CUDA 12.8–13.5 driver & NVRTC/cuBLAS libraries (`nvrtc64_130_0.dll` + `cublas64_13.dll` on Windows, or `libnvrtc.so.13` + `libcublas.so.13` on Linux)
-- Downloaded model directories in the project root (or passed via `--model` / `--dflash-dir`):
-  - `Qwen4-35B-A3B-NVFP4/`
-  - `Qwen4-35B-A3B-Dflash2/`
-- Vendored `Vendor/swift-rune/` (includes Windows Swift 6.3 compatibility, static Windows linking to avoid the PE 65,535 export cap, `GlyphAtlas` recursive-lock fix, and NVIDIA GLSL `unpack_f16x2` reserved-keyword fix).
+- **Disk space:** ~50 GiB free on an NVMe SSD for automatic runtime downloads of `RadixArk/Qwen4-35B-A3B-NVFP4` and `RadixArk/Qwen4-35B-A3B-Dflash2` (or point `--model` / `--dflash-dir` at existing local copies)
+- **Optional for building `qwen-studio` from source:** [`mweinbach/swift-rune`](https://github.com/mweinbach/swift-rune) checked out in `Vendor/swift-rune` (handled automatically by `install.ps1 -WithStudio` + `installers/apply-swift-rune-windows-patches.ps1`)
 
 ---
 
-## Building
+## Building From Source
 
 ```powershell
 # Build the release Blackwell inference engine & CLI (~45s clean, ~10s incremental)
-swift build -c release --product qwen-engine -j 20
+swift build -c release --product qwen-engine
 
-# Build the Swift-Rune desktop Control Center UI
-swift build --product qwen-studio -j 20
+# Build the Swift-Rune desktop Control Center UI (requires Vendor/swift-rune)
+.\installers\apply-swift-rune-windows-patches.ps1
+swift build -c release --product qwen-studio
 ```
 
 ---

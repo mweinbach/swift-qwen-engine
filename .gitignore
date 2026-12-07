@@ -1,6 +1,7 @@
 /target
 /.build
 /Vendor
+/dist
 /Qwen4-35B-A3B-FP8
 /Qwen4-35B-A3B-NVFP4
 /Qwen4-35B-A3B-Dflash2

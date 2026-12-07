@@ -1,0 +1,133 @@
+name: Build & Publish Blackwell Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+      with_studio:
+        description: "Include Qwen Studio desktop UI in Windows installers"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64-rtx5090:
+    name: Windows x64 — RTX 5090 (sm_120a)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Swift 6.4 toolchain (x64)
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.4"
+
+      - name: Fetch swift-rune (optional Qwen Studio)
+        if: ${{ inputs.with_studio != false }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path Vendor | Out-Null
+          git clone --depth 1 https://github.com/mweinbach/swift-rune.git Vendor/swift-rune
+          .\installers\apply-swift-rune-windows-patches.ps1 -RuneDir Vendor\swift-rune
+
+      - name: Build & Package Windows x64 RTX 5090 Installer
+        shell: pwsh
+        run: |
+          $ver = if ("${{ github.ref_name }}" -match "^v(.+)$") { $Matches[1] } else { "${{ inputs.version || '1.0.0' }}" }
+          $args = @("-Profile", "rtx5090-x64", "-Version", $ver)
+          if ("${{ inputs.with_studio }}" -ne "false") { $args += "-WithStudio" }
+          .\installers\package-release.ps1 @args
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-rtx5090
+          path: |
+            dist/qwen-engine-windows-x64-rtx5090.zip
+            dist/Qwen4Engine-Setup-Windows-x64-RTX5090-*.exe
+
+  windows-arm64-rtx-spark:
+    name: Windows ARM64 — RTX Spark N1X (sm_121a)
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Swift 6.4 toolchain (ARM64)
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.4"
+
+      - name: Fetch swift-rune (optional Qwen Studio)
+        if: ${{ inputs.with_studio != false }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path Vendor | Out-Null
+          git clone --depth 1 https://github.com/mweinbach/swift-rune.git Vendor/swift-rune
+          .\installers\apply-swift-rune-windows-patches.ps1 -RuneDir Vendor\swift-rune
+
+      - name: Build & Package Windows ARM64 RTX Spark Installer
+        shell: pwsh
+        run: |
+          $ver = if ("${{ github.ref_name }}" -match "^v(.+)$") { $Matches[1] } else { "${{ inputs.version || '1.0.0' }}" }
+          $args = @("-Profile", "rtx-spark-arm64", "-Version", $ver)
+          if ("${{ inputs.with_studio }}" -ne "false") { $args += "-WithStudio" }
+          .\installers\package-release.ps1 @args
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-rtx-spark
+          path: |
+            dist/qwen-engine-windows-arm64-rtx-spark.zip
+            dist/Qwen4Engine-Setup-Windows-ARM64-RTX-Spark-*.exe
+
+  linux-x64-rtx5090:
+    name: Linux x64 — RTX 5090 (sm_120a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.4"
+      - name: Build & Package Linux x64 RTX 5090 Tarball
+        run: bash ./installers/package-release.sh --profile rtx5090-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-rtx5090
+          path: dist/qwen-engine-linux-x64-rtx5090.tar.gz
+
+  linux-arm64-dgx-spark:
+    name: Linux aarch64 — DGX Spark GB10 (sm_121a)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.4"
+      - name: Build & Package Linux aarch64 DGX Spark Tarball
+        run: bash ./installers/package-release.sh --profile dgx-spark-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-dgx-spark
+          path: dist/qwen-engine-linux-arm64-dgx-spark.tar.gz
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-x64-rtx5090, windows-arm64-rtx-spark, linux-x64-rtx5090, linux-arm64-dgx-spark]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
