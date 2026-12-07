@@ -15,6 +15,8 @@ public struct PrefixCacheStats: Sendable {
         let tot = hits + misses
         return tot > 0 ? (Double(hits) / Double(tot)) * 100.0 : 0.0
     }
+
+    public init() {}
 }
 
 /// Zero-VRAM page-locked (Pinned DDR5) Exact Prefix Cache for Qwen4-35B-A3B hybrid state:

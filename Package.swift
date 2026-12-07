@@ -1,12 +1,26 @@
-// swift-tools-version: 6.3
+// swift-tools-version: 6.4
 
 import Foundation
 import PackageDescription
 
-let hasLocalSwiftRune: Bool = {
+let localSwiftRunePath: String? = {
+    let fm = FileManager.default
     let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    let runePkg = dir.appendingPathComponent("Vendor/swift-rune/Package.swift").path
-    return FileManager.default.fileExists(atPath: runePkg)
+    var candidates: [String] = []
+    if let env = ProcessInfo.processInfo.environment["QWEN_SWIFT_RUNE_PATH"], !env.isEmpty {
+        candidates.append(env)
+    }
+    candidates.append(dir.appendingPathComponent("Vendor/swift-rune").path)
+    candidates.append(dir.deletingLastPathComponent().appendingPathComponent("swift-rune").path)
+    let home = fm.homeDirectoryForCurrentUser
+    candidates.append(home.appendingPathComponent("Projects/swift-rune").path)
+    for path in candidates {
+        let pkg = (path as NSString).appendingPathComponent("Package.swift")
+        if fm.fileExists(atPath: pkg) {
+            return path
+        }
+    }
+    return nil
 }()
 
 var products: [Product] = [
@@ -73,10 +87,10 @@ var targets: [Target] = [
     ),
 ]
 
-if hasLocalSwiftRune {
+if let runePath = localSwiftRunePath {
     products.append(.library(name: "QwenUI", targets: ["QwenUI"]))
     products.append(.executable(name: "qwen-studio", targets: ["QwenStudioApp"]))
-    dependencies.append(.package(path: "Vendor/swift-rune", traits: []))
+    dependencies.append(.package(path: runePath, traits: []))
     targets.append(
         .target(
             name: "QwenUI",

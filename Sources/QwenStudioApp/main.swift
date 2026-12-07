@@ -1,22 +1,30 @@
 import Foundation
 import QwenUI
 
-private func defaultModelDir() -> String {
-    let cwd = FileManager.default.currentDirectoryPath
-    let candidate = (cwd as NSString).appendingPathComponent("Qwen4-35B-A3B-NVFP4")
-    if FileManager.default.fileExists(atPath: candidate) { return candidate }
-    return "C:\\Users\\maxw6\\.t3\\projects\\qwen-engine\\Qwen4-35B-A3B-NVFP4"
+private func findDefaultDir(_ folderName: String) -> String {
+    let fm = FileManager.default
+    let cwd = fm.currentDirectoryPath
+    let home = ProcessInfo.processInfo.environment["HOME"]
+        ?? ProcessInfo.processInfo.environment["USERPROFILE"]
+        ?? ""
+    var candidates = [
+        (cwd as NSString).appendingPathComponent(folderName),
+    ]
+    if !home.isEmpty {
+        candidates.append((home as NSString).appendingPathComponent(folderName))
+        candidates.append(((home as NSString).appendingPathComponent("models") as NSString).appendingPathComponent(folderName))
+    }
+    #if os(Windows)
+    candidates.append("C:\\Users\\maxw6\\.t3\\projects\\qwen-engine\\\(folderName)")
+    #endif
+    for c in candidates where fm.fileExists(atPath: c) {
+        return c
+    }
+    return candidates[0]
 }
 
-private func defaultDFlashDir() -> String {
-    let cwd = FileManager.default.currentDirectoryPath
-    let candidate = (cwd as NSString).appendingPathComponent("Qwen4-35B-A3B-Dflash2")
-    if FileManager.default.fileExists(atPath: candidate) { return candidate }
-    return "C:\\Users\\maxw6\\.t3\\projects\\qwen-engine\\Qwen4-35B-A3B-Dflash2"
-}
-
-var modelDir = defaultModelDir()
-var dflashDir = defaultDFlashDir()
+var modelDir = findDefaultDir("Qwen4-35B-A3B-NVFP4")
+var dflashDir = findDefaultDir("Qwen4-35B-A3B-Dflash2")
 var maxSeqLen = 16_384
 var autoLoad = false
 
